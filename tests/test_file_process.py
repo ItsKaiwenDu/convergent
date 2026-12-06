@@ -1,12 +1,15 @@
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
 from rich.console import Console
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -14,15 +17,48 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from convergent import Converter, clean_paths
+from customs import file_process, shortcut
 from customs.file_process import (
     FORMAT_REGISTRY,
+    clear_failed_run,
     get_expected_output_path,
+    load_failed_run,
+    process,
     process_single_file,
     save_failed_run,
-    load_failed_run,
-    clear_failed_run,
-    process,
 )
+from customs.run_command import (
+    CURRENT_REQUEST_ID,
+    _REQUEST_PROCESSES,
+    run_command,
+    run_command_output,
+    set_request_context,
+    terminate_active_processes,
+)
+
+
+def _make_sample_png(path: Path, width: int = 32, height: int = 24) -> Path:
+    if shutil.which("magick"):
+        subprocess.run(
+            ["magick", "-size", f"{width}x{height}", "xc:steelblue", str(path)],
+            check=True,
+            capture_output=True,
+        )
+        return path
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack("!I", len(data)) + kind + data + struct.pack("!I", zlib.crc32(kind + data))
+
+    raw_row = b"\x00" + (b"\x10\x80\xff" * width)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack("!2I5B", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw_row * height))
+        + chunk(b"IEND", b"")
+    )
+    path.write_bytes(png_bytes)
+    return path
 
 
 class TestFileProcess(unittest.TestCase):
@@ -43,12 +79,10 @@ class TestFileProcess(unittest.TestCase):
         self.assertEqual(clean_paths("-"), ["-"])
 
     def test_clean_paths_quoted_and_spaces(self):
-        # Existing file with space in path
         test_file = self.dir_path / "My Photo 2026.jpg"
         test_file.write_bytes(b"data")
         self.assertEqual(clean_paths(str(test_file)), [str(test_file)])
 
-        # Quoted strings
         raw = f"'{self.dir_path}/a.jpg' '{self.dir_path}/b.jpg'"
         cleaned = clean_paths(raw)
         self.assertEqual(len(cleaned), 2)
@@ -67,10 +101,9 @@ class TestFileProcess(unittest.TestCase):
             self.assertNotIn("JPEG", fd.targets, f"JPEG should not be in targets for {fd.name}")
             self.assertNotEqual(fd.name, "TIFF", "TIFF should not exist as a registered format")
             self.assertNotIn("TIFF", fd.targets, f"TIFF should not be in targets for {fd.name}")
-            # Ensure handler method exists on Converter
             self.assertTrue(
                 hasattr(conv, fd.handler_method),
-                f"Converter is missing handler method '{fd.handler_method}' for {fd.name}"
+                f"Converter is missing handler method '{fd.handler_method}' for {fd.name}",
             )
         self.assertNotIn("JPEG", conv.formats)
         self.assertNotIn("TIFF", conv.formats)
@@ -84,42 +117,45 @@ class TestFileProcess(unittest.TestCase):
         self.assertIn("TXT", conv.formats)
         self.assertEqual(conv.formats["TXT"], ["PDF", "HTML", "DOCX", "MD", "RTF"])
 
+    def test_ogg_audio_extraction_supported_in_registry(self):
+        video_fmts = ["MP4", "MKV", "MOV", "AVI", "WEBM"]
+        for vf in video_fmts:
+            fdef = next(fd for fd in FORMAT_REGISTRY if fd.name == vf)
+            self.assertIn("OGG", fdef.targets)
+
     def test_expected_output_path_resolution(self):
         pdf_file = self.dir_path / "report.pdf"
         img_file = self.dir_path / "photo.jpg"
 
-        # PDF -> Image outputs to _images folder
         self.assertEqual(
             get_expected_output_path(pdf_file, "JPG"),
-            self.dir_path / "report_images"
+            self.dir_path / "report_images",
         )
         self.assertEqual(
             get_expected_output_path(pdf_file, "PNG"),
-            self.dir_path / "report_images"
+            self.dir_path / "report_images",
         )
         self.assertEqual(
             get_expected_output_path(pdf_file, "TIF"),
-            self.dir_path / "report_images"
+            self.dir_path / "report_images",
         )
 
-        # PDF -> OCR (TXT/MD/DOCX) outputs to a single file
         self.assertEqual(
             get_expected_output_path(pdf_file, "TXT"),
-            self.dir_path / "report.txt"
+            self.dir_path / "report.txt",
         )
         self.assertEqual(
             get_expected_output_path(pdf_file, "MD"),
-            self.dir_path / "report.md"
+            self.dir_path / "report.md",
         )
         self.assertEqual(
             get_expected_output_path(pdf_file, "DOCX"),
-            self.dir_path / "report.docx"
+            self.dir_path / "report.docx",
         )
 
-        # Standard file conversion
         self.assertEqual(
             get_expected_output_path(img_file, "PNG"),
-            self.dir_path / "photo.png"
+            self.dir_path / "photo.png",
         )
 
     def test_failed_run_lifecycle(self):
@@ -160,7 +196,6 @@ class TestFileProcess(unittest.TestCase):
         src_file = self.dir_path / "test.docx"
         src_file.touch()
 
-        # DOCX only converts to PDF
         fname, success, err, dur = process_single_file(conv, src_file, "MP4")
         self.assertFalse(success)
         self.assertIn("Target MP4 not supported for DOCX", err)
@@ -175,6 +210,18 @@ class TestFileProcess(unittest.TestCase):
         self.assertTrue(success)
         self.assertIn("Skipped (Same format)", msg)
 
+    def test_same_format_distinct_destination_copies_file(self):
+        conv = Converter()
+        src_png = self.dir_path / "icon.png"
+        src_png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        dest_dir = self.dir_path / "copied_dir"
+
+        name, success, err, _ = process_single_file(conv, src_png, "PNG", output_dir=dest_dir)
+        self.assertTrue(success)
+        self.assertEqual(err, "")
+        self.assertTrue((dest_dir / "icon.png").exists())
+        self.assertEqual((dest_dir / "icon.png").read_bytes(), src_png.read_bytes())
+
     def test_process_single_file_with_mock_handler(self):
         conv = MagicMock()
         conv.formats = {"JPG": ["PNG"]}
@@ -187,6 +234,50 @@ class TestFileProcess(unittest.TestCase):
         self.assertTrue(success)
         self.assertEqual(err, "")
         conv.convert_image.assert_called_once()
+
+    def test_document_staging_preserves_resource_dir(self):
+        conv = Converter()
+        md_file = self.dir_path / "notes.md"
+        md_file.write_text("# Notes\n![img](sub/img.png)")
+        out_dir = self.dir_path / "custom_out"
+        out_dir.mkdir()
+
+        with patch.object(conv, "convert_markdown") as mock_conv_md:
+            mock_conv_md.return_value = (True, "")
+            process_single_file(conv, md_file, "PDF", output_dir=str(out_dir))
+            self.assertTrue(mock_conv_md.called)
+            self.assertEqual(mock_conv_md.call_args[1].get("resource_dir"), self.dir_path)
+
+    def test_process_single_file_staging_prevents_sibling_clobbering(self):
+        conv = Converter()
+
+        src_dir = self.dir_path / "src"
+        src_dir.mkdir()
+        out_dir = self.dir_path / "out"
+        out_dir.mkdir()
+
+        src_file = src_dir / "photo.jpg"
+        src_file.write_bytes(b"original jpg content")
+
+        sibling_file = src_dir / "photo.png"
+        sibling_file.write_bytes(b"precious sibling content")
+
+        def mock_convert_image(source, target_ext, **kwargs):
+            out_p = source.with_suffix(f".{target_ext.lower()}")
+            out_p.write_bytes(b"converted png data")
+            return True, ""
+
+        with patch.object(conv, "convert_image", side_effect=mock_convert_image):
+            name, success, err, dur = process_single_file(
+                conv, src_file, "PNG", output_dir=out_dir
+            )
+            self.assertTrue(success)
+            self.assertTrue(sibling_file.exists())
+            self.assertEqual(sibling_file.read_bytes(), b"precious sibling content")
+
+            dest_file = out_dir / "photo.png"
+            self.assertTrue(dest_file.exists())
+            self.assertEqual(dest_file.read_bytes(), b"converted png data")
 
     def test_process_batch_discovery_and_cache(self):
         conv = MagicMock()
@@ -203,7 +294,6 @@ class TestFileProcess(unittest.TestCase):
         def mock_get_char():
             return "1"
 
-        # Batch process without cache
         res = process(
             conv=conv,
             console=self.console,
@@ -221,6 +311,74 @@ class TestFileProcess(unittest.TestCase):
         self.assertIn("1.png", out_names)
         self.assertIn("2.png", out_names)
 
+    def test_batch_stem_collision_disambiguation(self):
+        conv = Converter()
+
+        img1 = self.dir_path / "graphic.jpg"
+        img2 = self.dir_path / "graphic.png"
+        img1.write_bytes(b"jpg content")
+        img2.write_bytes(b"png content")
+
+        out_dir = self.dir_path / "output_webp"
+        out_dir.mkdir()
+
+        def fake_convert_image(source, target_ext, **kwargs):
+            out_p = kwargs.get("output_file")
+            if not out_p:
+                out_p = source.with_suffix(f".{target_ext.lower()}")
+            out_p.write_bytes(b"webp data")
+            return True, ""
+
+        with patch.object(conv, "prepare_conversion", return_value=True), \
+             patch.object(conv, "convert_image", side_effect=fake_convert_image):
+            converted = conv.process(
+                source_formats=["JPG", "PNG"],
+                target_format="WEBP",
+                paths=[str(self.dir_path)],
+                output_dir=str(out_dir),
+                interactive=False,
+            )
+            self.assertEqual(len(converted), 2)
+            out_names = {Path(p).name for p in converted}
+            self.assertIn("graphic_jpg.webp", out_names)
+            self.assertIn("graphic_png.webp", out_names)
+
+    def test_batch_second_order_stem_collision_disambiguation(self):
+        conv = Converter()
+
+        img1 = self.dir_path / "asset.jpg"
+        img2 = self.dir_path / "asset.png"
+        img3 = self.dir_path / "asset_jpg.png"
+        img1.write_bytes(b"jpg content")
+        img2.write_bytes(b"png content")
+        img3.write_bytes(b"asset_jpg png content")
+
+        out_dir = self.dir_path / "output_png"
+        out_dir.mkdir()
+
+        def fake_convert_image(source, target_ext, **kwargs):
+            out_p = kwargs.get("output_file")
+            if not out_p:
+                out_p = source.with_suffix(f".{target_ext.lower()}")
+            out_p.write_bytes(b"png data")
+            return True, ""
+
+        with patch.object(conv, "prepare_conversion", return_value=True), \
+             patch.object(conv, "convert_image", side_effect=fake_convert_image):
+            converted = conv.process(
+                source_formats=["JPG", "PNG"],
+                target_format="PNG",
+                paths=[str(self.dir_path)],
+                output_dir=str(out_dir),
+                interactive=False,
+            )
+            self.assertEqual(len(converted), 3)
+            out_names = {Path(p).name for p in converted}
+            self.assertEqual(len(out_names), 3)
+            self.assertIn("asset_jpg.png", out_names)
+            self.assertIn("asset_png.png", out_names)
+            self.assertIn("asset_jpg_1.png", out_names)
+
     def test_collision_policy_skip(self):
         conv = MagicMock()
         conv.formats = {"JPG": ["PNG"]}
@@ -230,13 +388,10 @@ class TestFileProcess(unittest.TestCase):
         src_file.write_bytes(b"jpg content")
         existing_out.write_bytes(b"existing png content")
 
-        def mock_get_char():
-            return "s"
-
         res = process(
             conv=conv,
             console=self.console,
-            get_char=mock_get_char,
+            get_char=lambda: "s",
             source_formats=["JPG"],
             target_format="PNG",
             paths=[str(src_file)],
@@ -246,7 +401,6 @@ class TestFileProcess(unittest.TestCase):
             interactive=False,
         )
 
-        # Existing output was skipped, no conversion performed
         self.assertEqual(res, [])
         self.assertEqual(existing_out.read_bytes(), b"existing png content")
         conv.convert_image.assert_not_called()
@@ -266,13 +420,10 @@ class TestFileProcess(unittest.TestCase):
 
         conv.convert_image.side_effect = mock_convert
 
-        def mock_get_char():
-            return "o"
-
         res = process(
             conv=conv,
             console=self.console,
-            get_char=mock_get_char,
+            get_char=lambda: "o",
             source_formats=["JPG"],
             target_format="PNG",
             paths=[str(src_file)],
@@ -300,13 +451,10 @@ class TestFileProcess(unittest.TestCase):
 
         conv.convert_pdf.side_effect = mock_convert_pdf
 
-        def mock_get_char():
-            return "1"
-
         res = process(
             conv=conv,
             console=self.console,
-            get_char=mock_get_char,
+            get_char=lambda: "1",
             source_formats=["PDF"],
             target_format="TXT",
             paths=[str(src_pdf)],
@@ -317,10 +465,8 @@ class TestFileProcess(unittest.TestCase):
         )
 
         self.assertEqual(len(res), 1)
-        # Must discover scan.txt and NOT scan_images
         self.assertEqual(res[0], expected_txt)
         self.assertTrue(expected_txt.exists())
-
 
     def test_large_noninteractive_batch_never_reads_input(self):
         conv = Converter()
@@ -331,8 +477,10 @@ class TestFileProcess(unittest.TestCase):
         with patch.object(conv, "prepare_conversion", return_value=True), \
              patch("customs.file_process.process_single_file", side_effect=lambda c, f, *a: (f.name, True, "", 0)), \
              patch("customs.file_process.FAILED_RUN_FILE", self.dir_path / "failed.json"):
-            outputs = process(conv, self.console, prompt, ["PNG"], "JPG", files,
-                              interactive=False, use_cache=False, jobs=2)
+            outputs = process(
+                conv, self.console, prompt, ["PNG"], "JPG", files,
+                interactive=False, use_cache=False, jobs=2,
+            )
         self.assertEqual(len(outputs), 51)
         prompt.assert_not_called()
 
@@ -343,22 +491,27 @@ class TestFileProcess(unittest.TestCase):
         dst = src.with_suffix(".jpg")
         dst.write_bytes(b"original")
         prompt = MagicMock(side_effect=AssertionError("Unexpected prompt"))
-        with patch("customs.file_process.process_single_file") as convert, \
+        with patch("customs.file_process.process_single_file") as convert_fn, \
              patch("customs.file_process.FAILED_RUN_FILE", self.dir_path / "failed.json"):
-            result = process(conv, self.console, prompt, ["PNG"], "JPG", [src],
-                             interactive=False, use_cache=False)
+            result = process(
+                conv, self.console, prompt, ["PNG"], "JPG", [src],
+                interactive=False, use_cache=False,
+            )
         self.assertEqual(result, [])
         self.assertEqual(dst.read_bytes(), b"original")
-        convert.assert_not_called()
+        convert_fn.assert_not_called()
         prompt.assert_not_called()
 
     def test_saved_retry_preserves_all_conversion_settings(self):
         from customs.file_process import retry_options
+
         src = self.dir_path / "audio.wav"
         src.touch()
-        options = dict(fps="30", bitrate="192k", md_pdf_mode="raw", strip_metadata=True,
-                       use_cache=False, ocr=True, stt=True, model="turbo", language="zh",
-                       hwaccel="none", dpi=150)
+        options = dict(
+            fps="30", bitrate="192k", md_pdf_mode="raw", strip_metadata=True,
+            use_cache=False, ocr=True, stt=True, model="turbo", language="zh",
+            hwaccel="none", dpi=150,
+        )
         with patch("customs.file_process.FAILED_RUN_FILE", self.dir_path / "failed.json"):
             save_failed_run([src], ["WAV"], "TXT", **options)
             self.assertEqual(retry_options(load_failed_run()), options)
@@ -373,16 +526,75 @@ class TestFileProcess(unittest.TestCase):
         src = self.dir_path / "audio.wav"
         src.touch()
         with patch.object(conv, "prepare_conversion", return_value=True), \
-             patch("customs.file_process.process_single_file", side_effect=[(src.name, False, "failed", 0), (src.name, True, "", 0)]) as convert, \
+             patch("customs.file_process.process_single_file", side_effect=[(src.name, False, "failed", 0), (src.name, True, "", 0)]) as convert_fn, \
              patch("customs.file_process.sys.stdin.isatty", return_value=True), \
              patch("customs.file_process.FAILED_RUN_FILE", self.dir_path / "failed.json"):
-            outputs = process(conv, self.console, lambda _: "y", ["WAV"], "TXT", [src],
-                              interactive=True, use_cache=False, stt=True, model="tiny",
-                              language="es", hwaccel="none", dpi=150)
+            outputs = process(
+                conv, self.console, lambda _: "y", ["WAV"], "TXT", [src],
+                interactive=True, use_cache=False, stt=True, model="tiny",
+                language="es", hwaccel="none", dpi=150,
+            )
         self.assertEqual(len(outputs), 1)
-        self.assertEqual(convert.call_count, 2)
-        for call in convert.call_args_list:
+        self.assertEqual(convert_fn.call_count, 2)
+        for call in convert_fn.call_args_list:
             self.assertEqual(call.args[7:], (False, True, "tiny", "es", "none", 150))
+
+    def test_executor_propagates_request_context_and_cancels(self):
+        cancel_evt = threading.Event()
+        set_request_context("req_pool_123", cancel_evt)
+
+        observed_req_ids = []
+
+        def fake_worker(conv, f, *args, **kwargs):
+            observed_req_ids.append(CURRENT_REQUEST_ID.get())
+            return (f.name, True, "", 0.01)
+
+        f1 = self.dir_path / "f1.txt"
+        f1.touch()
+        conv = Converter()
+
+        try:
+            with patch("convergent.Converter.prepare_conversion", return_value=True), \
+                 patch("customs.file_process.process_single_file", side_effect=fake_worker):
+                file_process.process(
+                    conv, self.console, None, ["TXT"], "PDF", [str(f1)],
+                    overwrite=True, interactive=False,
+                )
+            self.assertEqual(observed_req_ids, ["req_pool_123"])
+        finally:
+            set_request_context(None, None)
+
+    @unittest.skipUnless(
+        bool((sys.platform == "darwin" and shutil.which("sips")) or shutil.which("magick") or shutil.which("convert")),
+        "ImageMagick or sips required",
+    )
+    def test_appledouble_ignored_across_discovery_and_batch(self):
+        conv = Converter()
+        src_dir = self.dir_path / "mixed"
+        src_dir.mkdir()
+        _make_sample_png(src_dir / "real.png")
+        (src_dir / "._real.png").write_bytes(b"\x00\x05\x16\x07" + b"\x00" * 32)
+        (src_dir / ".DS_Store").write_bytes(b"ds")
+
+        has_file, has_dir, exts = shortcut.inspect_paths([str(src_dir)])
+        self.assertTrue(has_dir)
+        self.assertEqual(exts, {"png"})
+
+        only_ad_dir = self.dir_path / "only_ad"
+        only_ad_dir.mkdir()
+        (only_ad_dir / "._ghost.mov").write_bytes(b"\x00\x05\x16\x07")
+        _, _, ghost_exts = shortcut.inspect_paths([str(only_ad_dir)])
+        self.assertEqual(ghost_exts, set())
+
+        out_dir = self.dir_path / "out_jpg"
+        with patch.object(conv, "prepare_conversion", return_value=True):
+            converted = conv.process(
+                ["PNG"], "JPG", [str(src_dir)],
+                output_dir=str(out_dir), overwrite=True, interactive=False, use_cache=False,
+            )
+        self.assertEqual(len(converted), 1)
+        self.assertTrue((out_dir / "real.jpg").exists())
+        self.assertFalse((out_dir / "._real.jpg").exists())
 
     @unittest.skipUnless(bool(shutil.which("magick")), "ImageMagick required")
     def test_case_insensitive_same_file_no_false_collision_and_strip_metadata_real(self):
@@ -489,6 +701,56 @@ class TestFileProcess(unittest.TestCase):
         self.assertTrue(dup.exists())
         self.assertGreater(dup.stat().st_size, 0)
         self.assertEqual(outputs, [dup])
+
+
+class TestRunCommand(unittest.TestCase):
+    def test_run_command_stdin_devnull(self):
+        success, _ = run_command(["cat"])
+        self.assertTrue(success)
+
+    def test_run_command_stderr_tail_truncation(self):
+        long_message = "A" * 2000
+        cmd = [sys.executable, "-c", f"import sys; sys.stderr.write('{long_message}'); sys.exit(1)"]
+        success, err = run_command(cmd)
+        self.assertFalse(success)
+        self.assertLessEqual(len(err), 1500)
+        self.assertEqual(err, "A" * 1500)
+
+    def test_run_command_timeout_kills_process(self):
+        ok, err = run_command([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.1)
+        self.assertFalse(ok)
+        self.assertIn("timed out", err.lower())
+
+    def test_run_command_tolerates_non_utf8_output(self):
+        cmd = [sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'\\xfe\\xff\\x00H\\x00i'); sys.exit(0)"]
+        ok, err = run_command(cmd)
+        self.assertTrue(ok)
+
+        code, out, stderr = run_command_output(cmd)
+        self.assertEqual(code, 0)
+        self.assertIn("\ufffd", stderr)
+
+    def test_request_scoped_cancellation_preserves_concurrent_requests(self):
+        proc_a = MagicMock()
+        proc_b = MagicMock()
+
+        cancel_evt_a = threading.Event()
+        set_request_context("req_A", cancel_evt_a)
+        _REQUEST_PROCESSES["req_A"].add(proc_a)
+
+        cancel_evt_b = threading.Event()
+        set_request_context("req_B", cancel_evt_b)
+        _REQUEST_PROCESSES["req_B"].add(proc_b)
+
+        try:
+            terminate_active_processes(request_id="req_A")
+            proc_a.terminate.assert_called_once()
+            proc_a.kill.assert_called_once()
+            proc_b.terminate.assert_not_called()
+            proc_b.kill.assert_not_called()
+        finally:
+            _REQUEST_PROCESSES.clear()
+            set_request_context(None, None)
 
 
 if __name__ == "__main__":
