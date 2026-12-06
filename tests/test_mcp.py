@@ -1345,7 +1345,10 @@ class TestMCPSpecializedTools(unittest.TestCase):
         dummy_audio = self.dir_path / "audio.mp3"
         dummy_audio.touch()
 
-        with patch("mcp_server.server.convert", return_value={"success": True, "converted_files": []}) as mock_cc:
+        with patch(
+            "mcp_server.server.convert",
+            side_effect=lambda *a, **k: {"success": True, "converted_files": []},
+        ) as mock_cc:
             res_unknown = stt(input_path=str(dummy_audio), model="custom-gpt-whisper-unknown")
             self.assertEqual(res_unknown.get("model_used"), "base")
             self.assertIn("warning", res_unknown)
