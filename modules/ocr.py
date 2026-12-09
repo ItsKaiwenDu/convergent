@@ -29,7 +29,7 @@ def required_dependencies(source_format, target_format, **options):
     if source_format == "PDF":
         if not any(shutil.which(cmd) for cmd in ("pdftoppm", "gs")):
             tools.append("ghostscript")
-    elif source_format not in ("PNG", "JPG", "JPEG"):
+    elif not HAS_MACOS_VISION and source_format not in ("PNG", "JPG", "JPEG", "WEBP"):
         if not any(shutil.which(cmd) for cmd in ("sips", "magick", "convert", "ffmpeg")):
             tools.append("imagemagick")
     if target_format == "DOCX":
@@ -264,19 +264,12 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
     target_ext = target_ext.upper()
     output = source.with_suffix(f".{target_ext.lower()}")
 
-    temp_png = None
     temp_dir = None
     ocr_sources = []
 
     if source.suffix.lower() == ".pdf":
         try:
             temp_dir, ocr_sources = _convert_pdf_to_temp_images(source)
-        except RuntimeError as e:
-            return False, str(e)
-    elif source.suffix.lower() in (".heic", ".heif", ".webp"):
-        try:
-            temp_png = _convert_image_to_temp_png(source)
-            ocr_sources = [temp_png]
         except RuntimeError as e:
             return False, str(e)
     else:
@@ -296,7 +289,23 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
                     
             # 2. Fallback/Standard option: Tesseract CLI
             if not text:
-                text = _ocr_tesseract(ocr_src)
+                iter_temp_png = None
+                try:
+                    suffix = ocr_src.suffix.lower()
+                    if suffix in (".heic", ".heif"):
+                        iter_temp_png = _convert_image_to_temp_png(ocr_src)
+                        text = _ocr_tesseract(iter_temp_png)
+                    elif suffix == ".webp":
+                        try:
+                            text = _ocr_tesseract(ocr_src)
+                        except RuntimeError:
+                            iter_temp_png = _convert_image_to_temp_png(ocr_src)
+                            text = _ocr_tesseract(iter_temp_png)
+                    else:
+                        text = _ocr_tesseract(ocr_src)
+                finally:
+                    if iter_temp_png is not None and iter_temp_png.exists():
+                        iter_temp_png.unlink()
 
             if text.strip():
                 page_texts.append(text)
@@ -373,8 +382,6 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
     except Exception as e:
         return False, str(e)
     finally:
-        if temp_png is not None and temp_png.exists():
-            temp_png.unlink()
         if temp_dir is not None and temp_dir.exists():
             shutil.rmtree(temp_dir, ignore_errors=True)
 

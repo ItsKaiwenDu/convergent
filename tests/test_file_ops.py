@@ -334,6 +334,13 @@ class TestSplit(unittest.TestCase):
             cmd_fast = mock_cmd.call_args[0][0]
             self.assertIn("-c", cmd_fast)
             self.assertEqual(cmd_fast[cmd_fast.index("-c") + 1], "copy")
+            self.assertEqual(cmd_fast[cmd_fast.index("-f") + 1], "segment")
+            self.assertEqual(cmd_fast[cmd_fast.index("-segment_time") + 1], "60.0")
+
+            split.split_video(sample_vid, mode="parts", num_parts=3, output_dir=self.dir_path / "split_parts_fast", interactive=False)
+            cmd_parts = mock_cmd.call_args[0][0]
+            self.assertEqual(cmd_parts[cmd_parts.index("-f") + 1], "segment")
+            self.assertEqual(cmd_parts[cmd_parts.index("-segment_times") + 1], "40,80")
 
             split.split_video(sample_vid, mode="interval", interval=60, output_dir=self.dir_path / "split_acc", interactive=False, accurate=True)
             cmd_acc = mock_cmd.call_args[0][0]
@@ -386,8 +393,69 @@ class TestSplit(unittest.TestCase):
                  patch("modules.split.run_command", side_effect=fake_run):
                 split.split_video(sample_vid, mode="parts", num_parts=5, output_dir=self.dir_path / "cancel_out", interactive=False)
             self.assertEqual(call_count[0], 1)
+
+            call_count[0] = 0
+            cancel_evt.clear()
+            with patch("modules.split.get_media_duration", return_value=120.0), \
+                 patch("modules.split.run_command", side_effect=fake_run):
+                split.split_video(sample_vid, mode="parts", num_parts=5, output_dir=self.dir_path / "cancel_acc_out", interactive=False, accurate=True)
+            self.assertEqual(call_count[0], 1)
         finally:
             set_request_context(None, None)
+
+    @unittest.skipUnless(bool(shutil.which("ffmpeg")), "FFmpeg required")
+    def test_split_video_and_audio_segment_muxer_real_ffmpeg(self):
+        src_mp4 = self.dir_path / "clip.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-f", "lavfi",
+                "-i", "testsrc=size=160x120:rate=10:duration=4",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-y", str(src_mp4),
+            ],
+            check=True,
+        )
+
+        vid_interval_dir = self.dir_path / "vid_interval"
+        vid_interval_dir.mkdir()
+        sentinel = vid_interval_dir / "part_999.mp4"
+        sentinel.write_bytes(b"existing-sentinel")
+
+        res = split.split_video(src_mp4, mode="interval", interval=2, output_dir=vid_interval_dir, interactive=False)
+        self.assertEqual(res, vid_interval_dir)
+        self.assertTrue((vid_interval_dir / "part_001.mp4").exists())
+        self.assertTrue((vid_interval_dir / "part_002.mp4").exists())
+        self.assertEqual(sentinel.read_bytes(), b"existing-sentinel")
+        generated_names = [Path(p).name for p in split.get_split_generated_files()]
+        self.assertNotIn("part_999.mp4", generated_names)
+        self.assertEqual(sorted(generated_names), ["part_001.mp4", "part_002.mp4"])
+
+        vid_parts_dir = self.dir_path / "vid_parts"
+        res_parts = split.split_video(src_mp4, mode="parts", num_parts=2, output_dir=vid_parts_dir, interactive=False)
+        self.assertEqual(res_parts, vid_parts_dir)
+        self.assertEqual(sorted(p.name for p in vid_parts_dir.glob("part_*.mp4")), ["part_001.mp4", "part_002.mp4"])
+
+        src_mp3 = self.dir_path / "tone.mp3"
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-f", "lavfi",
+                "-i", "sine=frequency=440:duration=4",
+                "-c:a", "libmp3lame", "-y", str(src_mp3),
+            ],
+            check=True,
+        )
+
+        aud_interval_dir = self.dir_path / "aud_interval"
+        res_aud = split.split_audio(src_mp3, mode="interval", interval=2, output_dir=aud_interval_dir, interactive=False)
+        self.assertEqual(res_aud, aud_interval_dir)
+        self.assertTrue((aud_interval_dir / "part_001.mp3").exists())
+        self.assertTrue((aud_interval_dir / "part_002.mp3").exists())
+
+        aud_parts_dir = self.dir_path / "aud_parts"
+        res_aud_parts = split.split_audio(src_mp3, mode="parts", num_parts=2, output_dir=aud_parts_dir, interactive=False)
+        self.assertEqual(res_aud_parts, aud_parts_dir)
+        self.assertEqual(sorted(p.name for p in aud_parts_dir.glob("part_*.mp3")), ["part_001.mp3", "part_002.mp3"])
 
     def test_ghostscript_split_isolated_staging_preserves_existing_pages(self):
         pdf_file = self.dir_path / "doc2.pdf"

@@ -333,6 +333,68 @@ def split_pdf(
 
     return None
 
+def _run_ffmpeg_segment_split(
+    path_obj: Path,
+    out_directory: Path,
+    out_ext: str,
+    *,
+    segment_time: Optional[float] = None,
+    segment_times: Optional[List[float]] = None,
+    interactive: bool = False,
+) -> Optional[Path]:
+    """Splits media with FFmpeg's single-pass segment muxer in an isolated staging dir."""
+    if is_current_request_cancelled():
+        return None
+
+    with tempfile.TemporaryDirectory() as staging_dir_str:
+        staging_dir = Path(staging_dir_str)
+        if segment_times is not None and len(segment_times) == 0:
+            cmd = [
+                "ffmpeg", "-i", str(path_obj),
+                "-c", "copy", "-y", "-loglevel", "error",
+                str(staging_dir / f"part_001{out_ext}"),
+            ]
+        else:
+            output_pattern = staging_dir / f"part_%03d{out_ext}"
+            cmd = ["ffmpeg", "-i", str(path_obj), "-c", "copy", "-f", "segment"]
+            if segment_times is not None:
+                times_arg = ",".join(f"{t:.6f}".rstrip("0").rstrip(".") for t in segment_times)
+                cmd += ["-segment_times", times_arg]
+            else:
+                cmd += ["-segment_time", str(segment_time)]
+            cmd += [
+                "-segment_start_number", "1",
+                "-reset_timestamps", "1",
+                "-y", "-loglevel", "error",
+                str(output_pattern),
+            ]
+
+        success, error = run_command(cmd)
+        if is_current_request_cancelled():
+            return None
+
+        if success:
+            staged_files = sorted(staging_dir.glob(f"part_*{out_ext}"))
+            if staged_files:
+                for idx, sf in enumerate(staged_files, 1):
+                    target_f = out_directory / sf.name
+                    shutil.move(str(sf), str(target_f))
+                    record_split_generated_file(target_f)
+                    if interactive:
+                        console.print(f" [bold green]✓[/bold green] Part {idx}: [bold green]DONE[/bold green]")
+                if interactive:
+                    console.print(f"\n[bold green]Split finished! Files are in {out_directory.name}/[/bold green]")
+                return out_directory
+            error = error or "FFmpeg generated no segments."
+
+        record_split_failed_parts([{"part": 1, "error": error or "Failed to generate segments"}])
+        if interactive:
+            console.print("[bold red]FAILED to split file[/bold red]")
+            if error:
+                console.print(f"   [dim]{error.strip()}[/dim]")
+        return None
+
+
 def split_video(
     path,
     mode="interval",
@@ -435,7 +497,16 @@ def split_video(
 
         if interactive:
             console.print(f"[bold cyan]Splitting into segments of {split_interval}s...[/bold cyan]")
-        
+
+        if not accurate:
+            return _run_ffmpeg_segment_split(
+                path_obj,
+                out_directory,
+                out_ext,
+                segment_time=split_interval,
+                interactive=interactive,
+            )
+
         any_success = False
         failed_parts = []
         for i in range(num_segments):
@@ -531,7 +602,17 @@ def split_video(
 
         if interactive:
             console.print(f"[bold cyan]Splitting into {parts_count} equal parts (~{split_interval:.2f}s each)...[/bold cyan]")
-        
+
+        if not accurate:
+            split_points = [i * split_interval for i in range(1, parts_count)]
+            return _run_ffmpeg_segment_split(
+                path_obj,
+                out_directory,
+                out_ext,
+                segment_times=split_points,
+                interactive=interactive,
+            )
+
         any_success = False
         failed_parts = []
         for i in range(parts_count):
@@ -636,34 +717,14 @@ def split_audio(
 
         if interactive:
             console.print(f"[bold cyan]Splitting into segments of {split_interval}s...[/bold cyan]")
-        
-        any_success = False
-        failed_parts = []
-        for i in range(num_segments):
-            if is_current_request_cancelled():
-                break
-            start = i * split_interval
-            out_file = out_directory / f"part_{i+1:03d}{out_ext}"
-            cmd = ["ffmpeg", "-ss", str(start), "-t", str(split_interval), "-i", str(path_obj), "-c", "copy", "-y", "-loglevel", "error", str(out_file)]
-            success, err = run_command(cmd)
-            if success and out_file.exists():
-                record_split_generated_file(out_file)
-                if interactive:
-                    console.print(f" [bold green]✓[/bold green] Part {i+1}: [bold green]DONE[/bold green]")
-                any_success = True
-            else:
-                failed_parts.append({"part": i + 1, "error": err or "Failed to generate segment"})
-                if interactive:
-                    console.print(f" [bold red]✗[/bold red] Part {i+1}: [bold red]FAILED[/bold red]")
-            if is_current_request_cancelled():
-                break
-        record_split_failed_parts(failed_parts)
-            
-        if any_success:
-            if interactive:
-                console.print(f"\n[bold green]Split finished! Files are in {out_directory.name}/[/bold green]")
-            return out_directory
-        return None
+
+        return _run_ffmpeg_segment_split(
+            path_obj,
+            out_directory,
+            out_ext,
+            segment_time=split_interval,
+            interactive=interactive,
+        )
 
     elif chosen_mode in ('2', 'ranges', 'range', 'custom'):
         if interactive:
@@ -734,34 +795,15 @@ def split_audio(
 
         if interactive:
             console.print(f"[bold cyan]Splitting into {parts_count} equal parts (~{split_interval:.2f}s each)...[/bold cyan]")
-        
-        any_success = False
-        failed_parts = []
-        for i in range(parts_count):
-            if is_current_request_cancelled():
-                break
-            start = i * split_interval
-            out_file = out_directory / f"part_{i+1:03d}{out_ext}"
-            cmd = ["ffmpeg", "-ss", str(start), "-t", str(split_interval), "-i", str(path_obj), "-c", "copy", "-y", "-loglevel", "error", str(out_file)]
-            success, err = run_command(cmd)
-            if success and out_file.exists():
-                record_split_generated_file(out_file)
-                if interactive:
-                    console.print(f" [bold green]✓[/bold green] Part {i+1}: [bold green]DONE[/bold green]")
-                any_success = True
-            else:
-                failed_parts.append({"part": i + 1, "error": err or "Failed to generate segment"})
-                if interactive:
-                    console.print(f" [bold red]✗[/bold red] Part {i+1}: [bold red]FAILED[/bold red]")
-            if is_current_request_cancelled():
-                break
-        record_split_failed_parts(failed_parts)
-            
-        if any_success:
-            if interactive:
-                console.print(f"\n[bold green]Split finished! Files are in {out_directory.name}/[/bold green]")
-            return out_directory
-        return None
+
+        split_points = [i * split_interval for i in range(1, parts_count)]
+        return _run_ffmpeg_segment_split(
+            path_obj,
+            out_directory,
+            out_ext,
+            segment_times=split_points,
+            interactive=interactive,
+        )
 
     return None
 

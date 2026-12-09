@@ -12,41 +12,8 @@ def required_dependencies(source_format, target_format, strip_metadata=False, **
 
 
 def convert_heic(source, target_ext, strip_metadata=False):
-    output = source.with_suffix(f".{target_ext.lower()}")
-    target_upper = target_ext.upper()
-    
-    # On macOS, sips natively handles HEIC conversion to common formats
-    if sys.platform == "darwin" and shutil.which("sips"):
-        sips_targets = {
-            "JPG": "jpeg",
-            "PNG": "png",
-            "TIF": "tiff",
-            "BMP": "bmp",
-            "GIF": "gif",
-            "PDF": "pdf"
-        }
-        if target_upper in sips_targets:
-            res, err = run_command(["sips", "-s", "format", sips_targets[target_upper], str(source), "--out", str(output)])
-            if res and (not output.exists() or output.stat().st_size == 0):
-                res, err = False, err or f"sips produced no valid output for {source.name}."
-            if res:
-                if strip_metadata:
-                    strip_cmd = "magick" if shutil.which("magick") else "convert"
-                    res, err = run_command([strip_cmd, str(output), "-strip", str(output)])
-                    if res and (not output.exists() or output.stat().st_size == 0):
-                        return False, err or f"Image conversion produced no valid output for {source.name}."
-                    return res, err
-                return True, ""
-
-    cmd_name = "magick" if shutil.which("magick") else ("convert" if shutil.which("convert") else "magick")
-    cmd = [cmd_name, str(source), "-auto-orient"]
-    if strip_metadata:
-        cmd.append("-strip")
-    cmd.append(str(output))
-    res, err = run_command(cmd)
-    if res and (not output.exists() or output.stat().st_size == 0):
-        return False, err or f"Image conversion produced no valid output for {source.name}."
-    return res, err
+    """Converts HEIC/HEIF image files by delegating to convert_image."""
+    return convert_image(source, target_ext, strip_metadata=strip_metadata)
 
 def _get_sips_orientation_flags(source: Path):
     """Return sips transform flags to normalize EXIF orientation (values 2-8)."""
@@ -123,27 +90,9 @@ def convert_image(source, target_ext, strip_metadata=False):
                 "GIF": "gif",
                 "PDF": "pdf"
             }
-            if target_upper in sips_targets:
-                orient_flags = _get_sips_orientation_flags(source)
-                sips_cmd = ["sips", "-s", "format", sips_targets[target_upper]]
-                if orient_flags:
-                    sips_cmd += orient_flags + ["-s", "orientation", "1"]
-                sips_cmd += [str(source), "--out", str(output)]
-                res, err = run_command(sips_cmd)
-                if res and (not output.exists() or output.stat().st_size == 0):
-                    res, err = False, err or f"sips produced no valid output for {source.name}."
-                if res and strip_metadata:
-                    strip_cmd = "magick" if shutil.which("magick") else "convert"
-                    res, err = run_command([strip_cmd, str(output), "-auto-orient", "-strip", str(output)])
-                elif not res and has_magick:
-                    # Fallback to ImageMagick if sips fails
-                    cmd = [cmd_name, str(source), "-auto-orient"]
-                    if strip_metadata:
-                        cmd.append("-strip")
-                    cmd.append(str(output))
-                    res, err = run_command(cmd)
-            elif target_upper == "WEBP" and source.suffix.lower() in (".arw", ".dng"):
-                # Convert to temp PNG first using sips, then use magick to convert PNG to WEBP
+            is_raw = source.suffix.lower() in (".arw", ".dng")
+            if is_raw and (target_upper == "WEBP" or (strip_metadata and has_magick)):
+                # Convert raw to temp PNG first using sips, then use magick to convert PNG to target
                 temp_png = source.with_suffix(".temp.png")
                 try:
                     success, sips_err = run_command(["sips", "-s", "format", "png", str(source), "--out", str(temp_png)])
@@ -158,6 +107,19 @@ def convert_image(source, target_ext, strip_metadata=False):
                 finally:
                     if temp_png.exists():
                         temp_png.unlink()
+            elif target_upper in sips_targets and not strip_metadata:
+                orient_flags = _get_sips_orientation_flags(source)
+                sips_cmd = ["sips", "-s", "format", sips_targets[target_upper]]
+                if orient_flags:
+                    sips_cmd += orient_flags + ["-s", "orientation", "1"]
+                sips_cmd += [str(source), "--out", str(output)]
+                res, err = run_command(sips_cmd)
+                if res and (not output.exists() or output.stat().st_size == 0):
+                    res, err = False, err or f"sips produced no valid output for {source.name}."
+                elif not res and has_magick:
+                    # Fallback to ImageMagick if sips fails
+                    cmd = [cmd_name, str(source), "-auto-orient", str(output)]
+                    res, err = run_command(cmd)
             else:
                 cmd = [cmd_name, str(source), "-auto-orient"]
                 if strip_metadata:

@@ -43,24 +43,72 @@ class TestImageAndOCR(unittest.TestCase):
         self.assertIn("MD", webp_def.targets)
         self.assertIn("DOCX", webp_def.targets)
 
+    @patch("modules.ocr.HAS_MACOS_VISION", False)
     @patch("modules.ocr._ocr_tesseract", return_value="Recognized text from webp")
     @patch("modules.ocr._convert_image_to_temp_png")
     def test_convert_webp_to_text(self, mock_convert_png, mock_ocr):
         webp_file = self.dir_path / "sample.webp"
         webp_file.write_bytes(b"dummy webp content")
 
-        fake_png = self.dir_path / "fake_tmp.png"
-        fake_png.write_bytes(b"dummy png content")
-        mock_convert_png.return_value = fake_png
-
         success, err = ocr.convert_image_to_text(webp_file, "TXT")
         self.assertTrue(success)
         self.assertEqual(err, "")
-        mock_convert_png.assert_called_once_with(webp_file)
+        mock_convert_png.assert_not_called()
+        mock_ocr.assert_called_once_with(webp_file)
 
         output_txt = self.dir_path / "sample.txt"
         self.assertTrue(output_txt.exists())
         self.assertEqual(output_txt.read_text(encoding="utf-8"), "Recognized text from webp")
+
+    @patch("modules.ocr.HAS_MACOS_VISION", False)
+    @patch("modules.ocr._convert_image_to_temp_png")
+    def test_convert_webp_to_text_tesseract_fallback_to_temp_png(self, mock_convert_png):
+        webp_file = self.dir_path / "fallback.webp"
+        webp_file.write_bytes(b"dummy webp content")
+
+        fake_png = self.dir_path / "fake_tmp.png"
+        fake_png.write_bytes(b"dummy png content")
+        mock_convert_png.return_value = fake_png
+
+        def fake_tesseract(path_arg):
+            if path_arg == webp_file:
+                raise RuntimeError("unsupported webp decode")
+            return "Recognized via fallback png"
+
+        with patch("modules.ocr._ocr_tesseract", side_effect=fake_tesseract) as mock_ocr:
+            success, err = ocr.convert_image_to_text(webp_file, "TXT")
+
+        self.assertTrue(success)
+        self.assertEqual(err, "")
+        mock_convert_png.assert_called_once_with(webp_file)
+        self.assertEqual(mock_ocr.call_count, 2)
+        self.assertFalse(fake_png.exists())
+        self.assertEqual(self.dir_path.joinpath("fallback.txt").read_text(encoding="utf-8"), "Recognized via fallback png")
+
+    def test_convert_heic_ocr_vision_skips_temp_png_and_tesseract_uses_temp_png(self):
+        heic_file = self.dir_path / "photo.heic"
+        heic_file.write_bytes(b"fake heic")
+
+        with patch("modules.ocr.HAS_MACOS_VISION", True), \
+             patch("modules.ocr._ocr_macos_native", return_value="Vision HEIC text") as mock_vision, \
+             patch("modules.ocr._convert_image_to_temp_png") as mock_convert_png, \
+             patch("modules.ocr._ocr_tesseract") as mock_tess:
+            ok, err = ocr.convert_image_to_text(heic_file, "TXT")
+        self.assertTrue(ok, err)
+        mock_vision.assert_called_once_with(heic_file)
+        mock_convert_png.assert_not_called()
+        mock_tess.assert_not_called()
+
+        fake_png = self.dir_path / "heic_tmp.png"
+        fake_png.write_bytes(b"png")
+        with patch("modules.ocr.HAS_MACOS_VISION", False), \
+             patch("modules.ocr._convert_image_to_temp_png", return_value=fake_png) as mock_convert_png, \
+             patch("modules.ocr._ocr_tesseract", return_value="Tesseract HEIC text") as mock_tess:
+            ok, err = ocr.convert_image_to_text(heic_file, "TXT")
+        self.assertTrue(ok, err)
+        mock_convert_png.assert_called_once_with(heic_file)
+        mock_tess.assert_called_once_with(fake_png)
+        self.assertFalse(fake_png.exists())
 
     @patch("modules.ocr.convert_image_to_text", return_value=(True, ""))
     def test_converter_convert_image_delegates_to_ocr(self, mock_ocr_convert):
@@ -96,16 +144,46 @@ class TestImageAndOCR(unittest.TestCase):
                 Path(cmd[-1]).write_bytes(b"fake-image-bytes")
             return True, ""
 
-        with patch("sys.platform", "darwin"), \
-             patch("shutil.which", return_value="/usr/local/bin/magick"), \
+        with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.shutil.which", side_effect=lambda c: f"/usr/local/bin/{c}" if c in ("sips", "magick") else None), \
              patch("modules.image.run_command", side_effect=fake_strip_cmd) as mock_cmd:
             success, _ = image.convert_image(src_img, "JPG", strip_metadata=True)
             self.assertTrue(success)
-            self.assertEqual(mock_cmd.call_count, 2)
-            strip_call_args = mock_cmd.call_args_list[1][0][0]
+            self.assertEqual(mock_cmd.call_count, 1)
+            strip_call_args = mock_cmd.call_args_list[0][0][0]
+            self.assertEqual(strip_call_args[0], "magick")
             self.assertIn("-auto-orient", strip_call_args)
             self.assertIn("-strip", strip_call_args)
             self.assertLess(strip_call_args.index("-auto-orient"), strip_call_args.index("-strip"))
+
+    def test_convert_heic_delegates_to_convert_image(self):
+        src_heic = self.dir_path / "photo.heic"
+        src_heic.write_bytes(b"fake heic")
+
+        def fake_run(cmd, cwd=None):
+            Path(cmd[-1]).write_bytes(b"out-bytes")
+            return True, ""
+
+        with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.shutil.which", side_effect=lambda c: f"/usr/local/bin/{c}" if c in ("sips", "magick") else None), \
+             patch("modules.image.run_command", side_effect=fake_run) as mock_cmd:
+            ok, err = image.convert_heic(src_heic, "JPG", strip_metadata=True)
+            self.assertTrue(ok, err)
+            self.assertEqual(mock_cmd.call_count, 1)
+            self.assertEqual(mock_cmd.call_args[0][0][0], "magick")
+            self.assertIn("-strip", mock_cmd.call_args[0][0])
+
+        mock_proc = MagicMock(stdout="  orientation: 6\n")
+        with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.shutil.which", side_effect=lambda c: "/usr/bin/sips" if c == "sips" else None), \
+             patch("modules.image.subprocess.run", return_value=mock_proc), \
+             patch("modules.image.run_command", side_effect=fake_run) as mock_cmd:
+            ok, err = image.convert_heic(src_heic, "PNG", strip_metadata=False)
+            self.assertTrue(ok, err)
+            self.assertEqual(mock_cmd.call_count, 1)
+            self.assertEqual(mock_cmd.call_args[0][0][0], "sips")
+            self.assertIn("-r", mock_cmd.call_args[0][0])
+            self.assertIn("90", mock_cmd.call_args[0][0])
 
     def test_image_sips_failure_falls_back_to_imagemagick(self):
         img_file = self.dir_path / "test_sips.png"
