@@ -36,7 +36,7 @@ def _probe_stream_codecs(source: Path):
             capture_output=True,
             stdin=subprocess.DEVNULL,
             text=True,
-            timeout=5,
+            timeout=15,
         )
         if res.returncode != 0:
             return None, None
@@ -66,6 +66,27 @@ def _can_stream_copy(source: Path, target_upper: str) -> bool:
     allowed_v, allowed_a = allowed
     return v_codecs.issubset(allowed_v) and a_codecs.issubset(allowed_a)
 
+
+_ORIGINAL_CAN_STREAM_COPY = _can_stream_copy
+
+
+def _plan_stream_copy(source: Path, target_upper: str):
+    """Return (copy_mode, v_codecs) where copy_mode is 'full', 'video_only', or 'none'."""
+    allowed = _STREAM_COPY_ALLOWLIST.get(target_upper)
+    if not allowed:
+        return "none", set()
+    if _can_stream_copy is not _ORIGINAL_CAN_STREAM_COPY:
+        return ("full", set()) if _can_stream_copy(source, target_upper) else ("none", set())
+    v_codecs, a_codecs = _probe_stream_codecs(source)
+    if not v_codecs:
+        return "none", set()
+    allowed_v, allowed_a = allowed
+    if not v_codecs.issubset(allowed_v):
+        return "none", v_codecs
+    if a_codecs.issubset(allowed_a):
+        return "full", v_codecs
+    return "video_only", v_codecs
+
 def required_dependencies(source_format, target_format, **options):
     return ["ffmpeg"]
 
@@ -75,12 +96,31 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
     target_upper = target_ext.upper()
     cmd = ["ffmpeg", "-i", str(source), "-y", "-loglevel", "error"]
 
-    if target_upper in ("MP4", "MOV", "MKV"):
-        if fps is None and bitrate is None and _can_stream_copy(source, target_upper):
-            copy_cmd = ["ffmpeg", "-i", str(source), "-y", "-loglevel", "error", "-c", "copy", str(output)]
-            copy_ok, _ = run_command(copy_cmd)
-            if copy_ok:
-                return True, ""
+    if target_upper in ("MP4", "MOV", "MKV", "AVI"):
+        if fps is None and bitrate is None:
+            copy_mode, v_codecs = _plan_stream_copy(source, target_upper)
+            if copy_mode == "full":
+                copy_cmd = [
+                    "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
+                    "-map", "0:v", "-map", "0:a?",
+                ]
+                if target_upper == "MP4" and "hevc" in v_codecs:
+                    copy_cmd += ["-tag:v", "hvc1"]
+                copy_cmd += ["-c", "copy", str(output)]
+                copy_ok, _ = run_command(copy_cmd)
+                if copy_ok:
+                    return True, ""
+            elif copy_mode == "video_only":
+                hybrid_cmd = [
+                    "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
+                    "-map", "0:v", "-map", "0:a?",
+                ]
+                if target_upper == "MP4" and "hevc" in v_codecs:
+                    hybrid_cmd += ["-tag:v", "hvc1"]
+                hybrid_cmd += ["-c:v", "copy", "-c:a", "aac", str(output)]
+                hybrid_ok, _ = run_command(hybrid_cmd)
+                if hybrid_ok:
+                    return True, ""
 
         encoder, extra_flags, mode_tag = get_video_encoder(target_upper, hwaccel)
         if bitrate:
@@ -115,8 +155,7 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
         if encoder != "libx264":
             fallback_cmd = [
                 "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
-                "-strict", "experimental"
+                "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac",
             ]
             if fps:
                 fallback_cmd += ["-r", str(fps)]

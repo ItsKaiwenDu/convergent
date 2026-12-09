@@ -177,12 +177,12 @@ class Converter:
             return None
         return combine.combine_pdfs(paths, output_path=output_path, interactive=interactive)
 
-    def combine_videos(self, paths, output_path=None, interactive=True):
+    def combine_videos(self, paths, output_path=None, interactive=True, hwaccel="auto"):
         if self._is_input_collision(paths, output_path, interactive=interactive):
             return None
         if not ensure_dependencies(combine.required_dependencies("video"), interactive=interactive, install=self.install_deps):
             return None
-        return combine.combine_videos(paths, output_path=output_path, interactive=interactive)
+        return combine.combine_videos(paths, output_path=output_path, interactive=interactive, hwaccel=hwaccel)
 
     def combine_audios(self, paths, output_path=None, interactive=True):
         if self._is_input_collision(paths, output_path, interactive=interactive):
@@ -227,10 +227,10 @@ class Converter:
             return None
         return split.split_pdf(path, mode=mode, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive, display_name=display_name)
 
-    def split_video(self, path, mode="interval", interval=None, ranges=None, num_parts=None, output_dir=None, interactive=True, accurate=False):
+    def split_video(self, path, mode="interval", interval=None, ranges=None, num_parts=None, output_dir=None, interactive=True, accurate=False, hwaccel="auto"):
         if not ensure_dependencies(split.required_dependencies("video"), interactive=interactive, install=self.install_deps):
             return None
-        return split.split_video(path, mode=mode, interval=interval, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive, accurate=accurate)
+        return split.split_video(path, mode=mode, interval=interval, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive, accurate=accurate, hwaccel=hwaccel)
 
     def split_audio(self, path, mode="interval", interval=None, ranges=None, num_parts=None, output_dir=None, interactive=True):
         if not ensure_dependencies(split.required_dependencies("audio"), interactive=interactive, install=self.install_deps):
@@ -330,7 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stt", action="store_true", help="Perform Speech-to-Text transcription on audio/video input")
     parser.add_argument("--model", default="base", choices=["standard", "mini", "medium", "large", "tiny", "base", "small", "turbo", "large-v3-turbo"], help="Whisper model size for STT: base (~142MB, daily use), tiny (~75MB, fastest speed), small (~466MB, better accuracy), turbo (~1.5GB, best accuracy); default: base")
     parser.add_argument("--language", default=None, help="Language code for STT transcription (e.g. en, es, zh, auto)")
-    parser.add_argument("--hwaccel", choices=["auto", "videotoolbox", "nvenc", "qsv", "none"], default="auto", help="Hardware acceleration mode for video encoding (default: auto)")
+    parser.add_argument("--hwaccel", choices=["auto", "videotoolbox", "nvenc", "qsv", "vaapi", "none"], default="auto", help="Hardware acceleration mode for video encoding (default: auto)")
     parser.add_argument("--cache", action="store_true", help="Enable content-addressable cache to skip unchanged files (default: enabled)")
     parser.add_argument("--no-cache", "--force", action="store_true", dest="no_cache", help="Disable cache and force re-conversion of all files")
     parser.add_argument("--cache-ttl", type=float, default=None, help="Cache Time-To-Live in days (default: 30 days, 0 to disable expiration)")

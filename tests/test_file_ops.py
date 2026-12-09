@@ -79,6 +79,65 @@ class TestCombine(unittest.TestCase):
             self.assertIn("anullsrc=", filter_str)
             self.assertIn("concat=n=2:v=1:a=1", filter_str)
 
+    def test_combine_videos_uses_hwaccel_with_software_fallback(self):
+        vid1 = self.dir_path / "v1.mp4"
+        vid2 = self.dir_path / "v2.mov"
+        vid1.touch()
+        vid2.touch()
+
+        captured = []
+
+        def fake_run_fallback(cmd):
+            captured.append(cmd)
+            if len(captured) == 1:
+                return False, "hw fail"
+            Path(cmd[-1]).touch()
+            return True, ""
+
+        with patch("modules.combine.get_video_encoder", return_value=("h264_videotoolbox", ["-allow_sw", "0", "-q:v", "65", "-pix_fmt", "yuv420p"], "vt")), \
+             patch("modules.combine.run_command", side_effect=fake_run_fallback), \
+             patch("modules.combine.has_audio_stream", return_value=False):
+            res = combine.combine_videos(
+                [str(vid1), str(vid2)],
+                output_path=str(self.dir_path / "out.mp4"),
+                interactive=False,
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(len(captured), 2)
+        hw_cmd, sw_cmd = captured
+        self.assertIn("h264_videotoolbox", hw_cmd)
+        self.assertNotIn("-hwaccel", hw_cmd)
+        self.assertIn("libx264", sw_cmd)
+        self.assertEqual(sw_cmd[sw_cmd.index("-preset") + 1], "fast")
+        self.assertNotIn("-hwaccel", sw_cmd)
+
+    def test_combine_videos_nvenc_omits_per_input_hwaccel_decode(self):
+        vid1 = self.dir_path / "v1.mp4"
+        vid2 = self.dir_path / "v2.mov"
+        vid1.touch()
+        vid2.touch()
+
+        captured = []
+
+        def fake_run(cmd):
+            captured.append(cmd)
+            Path(cmd[-1]).touch()
+            return True, ""
+
+        with patch("modules.combine.get_video_encoder", return_value=("h264_nvenc", ["-pix_fmt", "yuv420p"], "nvenc")), \
+             patch("modules.combine.run_command", side_effect=fake_run), \
+             patch("modules.combine.has_audio_stream", return_value=False):
+            res = combine.combine_videos(
+                [str(vid1), str(vid2)],
+                output_path=str(self.dir_path / "out_nvenc.mp4"),
+                interactive=False,
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(len(captured), 1)
+        nv_cmd = captured[0]
+        self.assertIn("h264_nvenc", nv_cmd)
+        self.assertNotIn("-hwaccel", nv_cmd)
+
     def test_same_extension_video_stream_incompatibility_checks(self):
         v1 = self.dir_path / "v1.mp4"
         v2 = self.dir_path / "v2.mp4"
@@ -279,6 +338,34 @@ class TestSplit(unittest.TestCase):
             split.split_video(sample_vid, mode="interval", interval=60, output_dir=self.dir_path / "split_acc", interactive=False, accurate=True)
             cmd_acc = mock_cmd.call_args[0][0]
             self.assertNotIn("copy", cmd_acc)
+
+    def test_split_video_accurate_uses_hwaccel_with_software_fallback(self):
+        sample_vid = self.dir_path / "sample.mp4"
+        sample_vid.touch()
+        captured = []
+
+        def fake_run(cmd):
+            captured.append(cmd)
+            if len(captured) == 1:
+                return False, "hw fail"
+            Path(cmd[-1]).touch()
+            return True, ""
+
+        with patch("modules.split.get_media_duration", return_value=30.0), \
+             patch("modules.split.get_video_encoder", return_value=("h264_videotoolbox", ["-allow_sw", "0", "-q:v", "65", "-pix_fmt", "yuv420p"], "vt")), \
+             patch("modules.split.run_command", side_effect=fake_run):
+            out_dir = split.split_video(
+                sample_vid, mode="interval", interval=60,
+                output_dir=self.dir_path / "split_hw", interactive=False, accurate=True,
+            )
+        self.assertIsNotNone(out_dir)
+        self.assertEqual(len(captured), 2)
+        hw_cmd, sw_cmd = captured
+        self.assertIn("h264_videotoolbox", hw_cmd)
+        self.assertNotIn("-hwaccel", hw_cmd)
+        self.assertIn("libx264", sw_cmd)
+        self.assertEqual(sw_cmd[sw_cmd.index("-preset") + 1], "fast")
+        self.assertNotIn("-hwaccel", sw_cmd)
 
     def test_split_loop_stops_subsequent_segments_on_cancellation(self):
         sample_vid = self.dir_path / "cancel_loop.mp4"

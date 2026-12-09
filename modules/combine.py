@@ -7,6 +7,7 @@ from pathlib import Path
 from customs.file_process import get_convergent_tmp_dir, is_ignored_system_file
 from customs.console import console, get_input, get_char, prompt_paths, clean_paths, prompt_destination, flush_stdin
 from customs.run_command import run_command, send_to_trash
+from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts
 
 def required_dependencies(kind):
     if kind in ("docx", "pptx"):
@@ -403,7 +404,7 @@ def combine_pdfs(paths, output_path=None, interactive=True):
                 console.print(f"   [dim]{error.strip()}[/dim]")
         return None
 
-def combine_videos(paths, output_path=None, interactive=True):
+def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
     video_exts = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
     video_files, base_dir = _collect_combine_files(paths, video_exts, "video", interactive=interactive)
     if not video_files:
@@ -500,9 +501,14 @@ def combine_videos(paths, output_path=None, interactive=True):
     tmp_dest = dest_path.parent / f".tmp_{uuid.uuid4().hex[:8]}_{dest_path.name}"
 
     def run_filter_complex_concat():
-        input_args = []
-        filter_chains = []
-        concat_inputs = []
+        target_ext = (dest_path.suffix.lstrip(".") or "MP4").upper()
+        encoder, extra_flags, _ = get_video_encoder(target_ext, hwaccel)
+        if not encoder:
+            encoder = "libx264"
+            extra_flags = ["-pix_fmt", "yuv420p"]
+        pre_input_flags, extra_vf_filters, post_flags = get_hwaccel_cmd_parts(encoder, extra_flags)
+        audio_codec = "libopus" if target_ext == "WEBM" else "aac"
+
         audio_cache = {}
 
         def _cached_has_audio(vf):
@@ -512,31 +518,54 @@ def combine_videos(paths, output_path=None, interactive=True):
 
         any_audio = any(_cached_has_audio(vf) for vf in video_files)
 
-        for idx, vf in enumerate(video_files):
-            input_args.extend(["-i", str(vf.resolve())])
-            filter_chains.append(
-                f"[{idx}:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v{idx}]"
-            )
-            if any_audio:
-                if _cached_has_audio(vf):
-                    filter_chains.append(f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{idx}]")
+        def _build_concat_cmd(enc, pre_flags, extra_vf, p_flags):
+            global_flags = list(pre_flags) if enc == "h264_vaapi" else []
+            input_args = []
+            filter_chains = []
+            concat_inputs = []
+
+            for idx, vf in enumerate(video_files):
+                input_args.extend(["-i", str(vf.resolve())])
+                filter_chains.append(
+                    f"[{idx}:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v{idx}]"
+                )
+                if any_audio:
+                    if _cached_has_audio(vf):
+                        filter_chains.append(f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{idx}]")
+                    else:
+                        dur = get_media_duration(str(vf))
+                        dur_val = max(dur, 0.1)
+                        filter_chains.append(f"anullsrc=channel_layout=stereo:sample_rate=44100:d={dur_val:.3f}[a{idx}]")
+                    concat_inputs.append(f"[v{idx}][a{idx}]")
                 else:
-                    dur = get_media_duration(str(vf))
-                    dur_val = max(dur, 0.1)
-                    filter_chains.append(f"anullsrc=channel_layout=stereo:sample_rate=44100:d={dur_val:.3f}[a{idx}]")
-                concat_inputs.append(f"[v{idx}][a{idx}]")
+                    concat_inputs.append(f"[v{idx}]")
+
+            a_flag = 1 if any_audio else 0
+            if extra_vf:
+                filter_chains.append(
+                    f"{''.join(concat_inputs)}concat=n={len(video_files)}:v=1:a={a_flag}[outv_sw]"
+                    + ("[outa]" if any_audio else "")
+                )
+                filter_chains.append(f"[outv_sw]{','.join(extra_vf)}[outv]")
             else:
-                concat_inputs.append(f"[v{idx}]")
+                filter_chains.append(
+                    f"{''.join(concat_inputs)}concat=n={len(video_files)}:v=1:a={a_flag}[outv]"
+                    + ("[outa]" if any_audio else "")
+                )
+            filter_str = ";".join(filter_chains)
 
-        a_flag = 1 if any_audio else 0
-        filter_chains.append(f"{''.join(concat_inputs)}concat=n={len(video_files)}:v=1:a={a_flag}[outv]" + ("[outa]" if any_audio else ""))
-        filter_str = ";".join(filter_chains)
+            cmd = ["ffmpeg"] + global_flags + input_args + ["-filter_complex", filter_str, "-map", "[outv]"]
+            if any_audio:
+                cmd += ["-map", "[outa]", "-c:a", audio_codec]
+            cmd += ["-c:v", enc] + list(p_flags) + ["-y", "-loglevel", "error", str(tmp_dest)]
+            return cmd
 
-        cmd = ["ffmpeg"] + input_args + ["-filter_complex", filter_str, "-map", "[outv]"]
-        if any_audio:
-            cmd += ["-map", "[outa]", "-c:a", "aac"]
-        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", "-loglevel", "error", str(tmp_dest)]
-        return run_command(cmd)
+        cmd = _build_concat_cmd(encoder, pre_input_flags, extra_vf_filters, post_flags)
+        ok, err = run_command(cmd)
+        if not ok and encoder != "libx264" and target_ext != "WEBM":
+            fallback_cmd = _build_concat_cmd("libx264", [], [], ["-preset", "fast", "-pix_fmt", "yuv420p"])
+            return run_command(fallback_cmd)
+        return ok, err
 
     is_mixed_video = (len({vf.suffix.lower() for vf in video_files}) > 1) or not are_videos_stream_compatible(video_files)
     temp_txt_path = get_convergent_tmp_dir() / f"temp_ffmpeg_concat_{uuid.uuid4().hex[:8]}.txt"

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import List
 from customs.run_command import send_to_trash, is_current_request_cancelled
 from customs.check_deps import MissingDependencyError
+from customs.hwaccel import get_optimal_workers
 
 FAILED_RUN_FILE = Path.home() / ".convergent_failed.json"
 
@@ -244,11 +245,22 @@ def process_single_file(conv, f, target_format, fps=None, bitrate=None, md_pdf_m
             is_pdf_to_images = (source_fmt == "PDF" and target_format in ("JPG", "PNG", "TIF", "BMP"))
             
             if is_distinct_dest and (not is_pdf_to_images or explicit_output_file is not None):
-                with tempfile.TemporaryDirectory() as staging_dir_str:
+                stage_parent = str(output_file.parent) if output_file.parent.is_dir() else None
+                try:
+                    stage_ctx = tempfile.TemporaryDirectory(prefix=".convergent_stage_", dir=stage_parent)
+                except OSError:
+                    stage_ctx = tempfile.TemporaryDirectory(prefix="convergent_stage_")
+                with stage_ctx as staging_dir_str:
                     staging_path = Path(staging_dir_str)
                     staged_input = staging_path / f.name
                     try:
-                        shutil.copy2(str(f), str(staged_input))
+                        if source_fmt != target_format:
+                            try:
+                                os.symlink(str(f.resolve()), str(staged_input))
+                            except OSError:
+                                shutil.copy2(str(f), str(staged_input))
+                        else:
+                            shutil.copy2(str(f), str(staged_input))
                     except Exception as e:
                         return f.name, False, f"Failed to stage input file: {e}", time.perf_counter() - start_time
                     
@@ -275,21 +287,20 @@ def process_single_file(conv, f, target_format, fps=None, bitrate=None, md_pdf_m
                             if not overwrite:
                                 return f.name, False, f"Destination already exists: {output_file.name}. Choose another output path or set overwrite=True.", time.perf_counter() - start_time
                             send_to_trash(output_file)
+                            if output_file.is_dir() and not output_file.is_symlink():
+                                shutil.rmtree(output_file)
+                            elif output_file.exists() or output_file.is_symlink():
+                                output_file.unlink()
 
                         if staged_out.exists():
                             output_file.parent.mkdir(parents=True, exist_ok=True)
-                            if staged_out.is_dir():
-                                if output_file.exists():
-                                    if output_file.is_dir():
-                                        shutil.rmtree(output_file)
-                                    else:
-                                        output_file.unlink()
-                                shutil.copytree(str(staged_out), str(output_file))
-                            else:
-                                shutil.copy2(str(staged_out), str(output_file))
+                            shutil.move(str(staged_out), str(output_file))
                         elif staged_input.resolve() == staged_out.resolve():
                             output_file.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(str(staged_input), str(output_file))
+                            if staged_input.is_symlink():
+                                shutil.copy2(str(staged_input), str(output_file))
+                            else:
+                                shutil.move(str(staged_input), str(output_file))
                         else:
                             success = False
                             error = f"Expected staged output was not found: {staged_out.name}"
@@ -679,7 +690,9 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
         console.print(f"[bold cyan]Found {num_files} files to convert...[/bold cyan]")
         
         if not jobs:
-            jobs = min(multiprocessing.cpu_count(), len(files))
+            is_stt_batch = bool(stt) or (target_format in ("TXT", "SRT", "VTT", "MD") and any(f.suffix.lower() in {".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg", ".mp4", ".mov", ".mkv", ".webm", ".avi"} for f in files))
+            is_gpu_video = (not is_stt_batch) and (hwaccel != "none") and (target_format in ("MP4", "MOV", "MKV", "AVI"))
+            jobs = get_optimal_workers(len(files), is_gpu_heavy=is_gpu_video, is_stt=is_stt_batch)
             
         success_count = 0
         fail_count = 0

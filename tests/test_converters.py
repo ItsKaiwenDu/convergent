@@ -5,6 +5,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -363,11 +364,12 @@ class TestVideoAudioAndHwaccel(unittest.TestCase):
         self.assertEqual(enc, "h264_videotoolbox")
         self.assertIn("-q:v", flags)
         self.assertNotIn("-b:v", flags)
+        self.assertEqual(flags[flags.index("-allow_sw") + 1], "0")
 
         src = self.dir_path / "in.avi"
         src.write_bytes(b"avi")
         with patch("modules.video._can_stream_copy", return_value=False), \
-             patch("modules.video.get_video_encoder", return_value=("h264_videotoolbox", ["-allow_sw", "1", "-q:v", "65", "-pix_fmt", "yuv420p"], "vt")), \
+             patch("modules.video.get_video_encoder", return_value=("h264_videotoolbox", ["-allow_sw", "0", "-q:v", "65", "-pix_fmt", "yuv420p"], "vt")), \
              patch("modules.video.run_command", return_value=(True, "")) as mock_cmd:
             video_mod.convert_video(src, "MP4", bitrate="2M")
         vt_cmd = mock_cmd.call_args[0][0]
@@ -398,6 +400,132 @@ class TestVideoAudioAndHwaccel(unittest.TestCase):
             self.assertFalse(caps["vaapi"])
         finally:
             hwaccel._cached_capabilities = None
+
+    def test_hwaccel_decode_flags_avi_support_and_worker_caps(self):
+        with patch("customs.hwaccel.detect_capabilities", return_value={"videotoolbox": True, "nvenc": False, "qsv": False, "vaapi": False}):
+            enc, flags, _ = hwaccel.get_video_encoder("AVI", "auto")
+        self.assertEqual(enc, "h264_videotoolbox")
+        self.assertEqual(flags[flags.index("-allow_sw") + 1], "0")
+        pre, vf, post = hwaccel.get_hwaccel_cmd_parts(enc, flags)
+        self.assertEqual(pre, [])
+        self.assertEqual(vf, [])
+        self.assertIn("-q:v", post)
+
+        self.assertEqual(hwaccel.get_hwaccel_cmd_parts("h264_nvenc", [])[0], ["-hwaccel", "cuda"])
+        self.assertEqual(hwaccel.get_hwaccel_cmd_parts("h264_qsv", [])[0], ["-hwaccel", "qsv"])
+
+        with patch("multiprocessing.cpu_count", return_value=16):
+            self.assertEqual(hwaccel.get_optimal_workers(10, is_gpu_heavy=True), 4)
+            self.assertEqual(hwaccel.get_optimal_workers(10, is_stt=True), 2)
+            self.assertEqual(hwaccel.get_optimal_workers(10, is_gpu_heavy=False), 10)
+            self.assertEqual(hwaccel.get_optimal_workers(10, is_gpu_heavy=True, requested_jobs=6), 6)
+
+    def test_detect_capabilities_thread_safe_single_probe(self):
+        hwaccel._cached_capabilities = None
+        fake_res = MagicMock(returncode=0, stdout=" V..... h264_videotoolbox\n")
+        try:
+            with patch.object(hwaccel, "CACHE_FILE", self.dir_path / "missing_hwcache.json"), \
+                 patch("subprocess.run", return_value=fake_res) as mock_run:
+                results = []
+                barrier = threading.Barrier(4)
+
+                def worker():
+                    barrier.wait()
+                    results.append(hwaccel.detect_capabilities())
+
+                threads = [threading.Thread(target=worker) for _ in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+
+                self.assertEqual(len(results), 4)
+                self.assertTrue(all(r["videotoolbox"] for r in results))
+                mock_run.assert_called_once()
+        finally:
+            hwaccel._cached_capabilities = None
+
+    def test_convert_video_avi_uses_hwaccel_and_fast_software_fallback(self):
+        src_mov = self.dir_path / "clip.mov"
+        src_mov.write_bytes(b"mov")
+
+        with patch("modules.video.get_video_encoder", return_value=("h264_videotoolbox", ["-allow_sw", "0", "-q:v", "65", "-pix_fmt", "yuv420p"], "vt")) as mock_enc, \
+             patch("modules.video.run_command", side_effect=[(False, "vt fail"), (True, "")]) as mock_cmd:
+            ok, err = video_mod.convert_video(src_mov, "AVI", fps=30, bitrate="2M")
+        self.assertTrue(ok, err)
+        mock_enc.assert_called_once_with("AVI", "auto")
+        self.assertEqual(mock_cmd.call_count, 2)
+        hw_cmd = mock_cmd.call_args_list[0][0][0]
+        sw_cmd = mock_cmd.call_args_list[1][0][0]
+        self.assertIn("h264_videotoolbox", hw_cmd)
+        self.assertEqual(hw_cmd[hw_cmd.index("-r") + 1], "30")
+        self.assertEqual(hw_cmd[hw_cmd.index("-b:v") + 1], "2M")
+        self.assertIn("libx264", sw_cmd)
+        self.assertEqual(sw_cmd[sw_cmd.index("-preset") + 1], "fast")
+        self.assertEqual(sw_cmd[sw_cmd.index("-r") + 1], "30")
+        self.assertEqual(sw_cmd[sw_cmd.index("-b:v") + 1], "2M")
+
+    def test_mov_to_mp4_stream_copy_hevc_tag_and_hybrid_pcm_audio(self):
+        src_mov = self.dir_path / "capture.mov"
+        src_mov.write_bytes(b"mov")
+
+        # 1. H.264 + AAC -> full stream copy with -map 0:v -map 0:a?
+        with patch("modules.video._probe_stream_codecs", return_value=({"h264"}, {"aac"})), \
+             patch("modules.video.run_command", return_value=(True, "")) as mock_cmd:
+            ok, err = video_mod.convert_video(src_mov, "MP4")
+        self.assertTrue(ok, err)
+        cmd_h264 = mock_cmd.call_args[0][0]
+        self.assertIn("-map", cmd_h264)
+        self.assertEqual(cmd_h264[-3:-1], ["-c", "copy"])
+        self.assertNotIn("-tag:v", cmd_h264)
+
+        # 2. HEVC + AAC -> full stream copy with -tag:v hvc1 before -c copy
+        with patch("modules.video._probe_stream_codecs", return_value=({"hevc"}, {"aac"})), \
+             patch("modules.video.run_command", return_value=(True, "")) as mock_cmd:
+            ok, err = video_mod.convert_video(src_mov, "MP4")
+        self.assertTrue(ok, err)
+        cmd_hevc = mock_cmd.call_args[0][0]
+        self.assertEqual(cmd_hevc[cmd_hevc.index("-tag:v") + 1], "hvc1")
+        self.assertEqual(cmd_hevc[-3:-1], ["-c", "copy"])
+
+        # 3. H.264 + pcm_s16le -> hybrid copy (-c:v copy -c:a aac)
+        with patch("modules.video._probe_stream_codecs", return_value=({"h264"}, {"pcm_s16le"})), \
+             patch("modules.video.run_command", return_value=(True, "")) as mock_cmd:
+            ok, err = video_mod.convert_video(src_mov, "MP4")
+        self.assertTrue(ok, err)
+        cmd_hybrid = mock_cmd.call_args[0][0]
+        self.assertEqual(cmd_hybrid[cmd_hybrid.index("-c:v") + 1], "copy")
+        self.assertEqual(cmd_hybrid[cmd_hybrid.index("-c:a") + 1], "aac")
+        self.assertIn("-map", cmd_hybrid)
+
+    def test_mov_pcm_to_mp4_hybrid_copy_real_ffmpeg(self):
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not installed")
+
+        src_mov = self.dir_path / "pcm_clip.mov"
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=green:s=160x120:d=0.5",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "pcm_s16le", "-shortest", "-y", str(src_mov),
+            ],
+            check=True,
+        )
+
+        with patch("modules.video.get_video_encoder", side_effect=AssertionError("Should not re-encode video")):
+            ok, err = video_mod.convert_video(src_mov, "MP4")
+        self.assertTrue(ok, err)
+        out_mp4 = src_mov.with_suffix(".mp4")
+        self.assertTrue(out_mp4.exists())
+
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "json", str(out_mp4)],
+            capture_output=True, text=True, check=True,
+        )
+        codecs = [s["codec_name"] for s in json.loads(probe.stdout)["streams"]]
+        self.assertEqual(codecs, ["h264", "aac"])
 
     def test_video_fps_bitrate_and_ogg_audio(self):
         src_video = self.dir_path / "clip.mp4"

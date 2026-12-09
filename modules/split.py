@@ -10,6 +10,7 @@ import contextvars
 from typing import List, Dict, Any, Optional
 from customs.console import console, get_input, get_char
 from customs.run_command import run_command, send_to_trash, is_current_request_cancelled
+from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts
 
 CURRENT_SPLIT_FAILED_PARTS: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar("CURRENT_SPLIT_FAILED_PARTS", default=None)
 LAST_SPLIT_FAILED_PARTS = []
@@ -341,6 +342,7 @@ def split_video(
     output_dir=None,
     interactive=True,
     accurate=False,
+    hwaccel="auto",
 ):
     reset_split_diagnostics()
     path_obj = Path(os.path.expanduser(path)).resolve()
@@ -377,6 +379,31 @@ def split_video(
     else:
         out_directory = path_obj.parent / f"{path_obj.stem}_split"
     out_directory.mkdir(parents=True, exist_ok=True)
+
+    def _run_split_segment(seek_args, out_file):
+        if not accurate:
+            cmd = ["ffmpeg"] + seek_args + ["-i", str(path_obj), "-c", "copy", "-y", "-loglevel", "error", str(out_file)]
+            return run_command(cmd)
+        target_ext = out_ext.lstrip(".").upper()
+        encoder, extra_flags, _ = get_video_encoder(target_ext, hwaccel)
+        if not encoder:
+            encoder = "libx264"
+            extra_flags = ["-pix_fmt", "yuv420p"]
+        pre_input_flags, extra_vf_filters, post_flags = get_hwaccel_cmd_parts(encoder, extra_flags)
+        audio_codec = "libopus" if target_ext == "WEBM" else "aac"
+        cmd = ["ffmpeg"] + pre_input_flags + seek_args + ["-i", str(path_obj)]
+        if extra_vf_filters:
+            cmd += ["-vf", ",".join(extra_vf_filters)]
+        cmd += ["-c:v", encoder] + post_flags + ["-c:a", audio_codec, "-y", "-loglevel", "error", str(out_file)]
+        ok, err = run_command(cmd)
+        if not ok and encoder != "libx264" and target_ext != "WEBM":
+            fallback_cmd = [
+                "ffmpeg", *seek_args, "-i", str(path_obj),
+                "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-y", "-loglevel", "error", str(out_file),
+            ]
+            return run_command(fallback_cmd)
+        return ok, err
     
     if chosen_mode in ('1', 'interval', 'fixed', 'segments', 'auto'):
         if interactive:
@@ -409,7 +436,6 @@ def split_video(
         if interactive:
             console.print(f"[bold cyan]Splitting into segments of {split_interval}s...[/bold cyan]")
         
-        copy_args = [] if accurate else ["-c", "copy"]
         any_success = False
         failed_parts = []
         for i in range(num_segments):
@@ -417,8 +443,7 @@ def split_video(
                 break
             start = i * split_interval
             out_file = out_directory / f"part_{i+1:03d}{out_ext}"
-            cmd = ["ffmpeg", "-ss", str(start), "-t", str(split_interval), "-i", str(path_obj)] + copy_args + ["-y", "-loglevel", "error", str(out_file)]
-            success, err = run_command(cmd)
+            success, err = _run_split_segment(["-ss", str(start), "-t", str(split_interval)], out_file)
             if success and out_file.exists():
                 record_split_generated_file(out_file)
                 if interactive:
@@ -451,15 +476,13 @@ def split_video(
             if not time_ranges:
                 return None
             
-        copy_args = [] if accurate else ["-c", "copy"]
         any_success = False
         failed_parts = []
         for idx, (start, end) in enumerate(time_ranges, 1):
             if is_current_request_cancelled():
                 break
             out_file = out_directory / f"part_{idx}_{int(start)}-{int(end)}{out_ext}"
-            cmd = ["ffmpeg", "-ss", str(start), "-to", str(end), "-i", str(path_obj)] + copy_args + ["-y", "-loglevel", "error", str(out_file)]
-            success, err = run_command(cmd)
+            success, err = _run_split_segment(["-ss", str(start), "-to", str(end)], out_file)
             if success and out_file.exists():
                 record_split_generated_file(out_file)
                 if interactive:
@@ -509,7 +532,6 @@ def split_video(
         if interactive:
             console.print(f"[bold cyan]Splitting into {parts_count} equal parts (~{split_interval:.2f}s each)...[/bold cyan]")
         
-        copy_args = [] if accurate else ["-c", "copy"]
         any_success = False
         failed_parts = []
         for i in range(parts_count):
@@ -517,8 +539,7 @@ def split_video(
                 break
             start = i * split_interval
             out_file = out_directory / f"part_{i+1:03d}{out_ext}"
-            cmd = ["ffmpeg", "-ss", str(start), "-t", str(split_interval), "-i", str(path_obj)] + copy_args + ["-y", "-loglevel", "error", str(out_file)]
-            success, err = run_command(cmd)
+            success, err = _run_split_segment(["-ss", str(start), "-t", str(split_interval)], out_file)
             if success and out_file.exists():
                 record_split_generated_file(out_file)
                 if interactive:

@@ -702,6 +702,46 @@ class TestFileProcess(unittest.TestCase):
         self.assertGreater(dup.stat().st_size, 0)
         self.assertEqual(outputs, [dup])
 
+    def test_distinct_dest_staging_symlinks_cross_format_and_copies_same_format(self):
+        conv = Converter()
+        src_dir = self.dir_path / "src"
+        out_dir = self.dir_path / "out"
+        src_dir.mkdir()
+        out_dir.mkdir()
+
+        src_mov = src_dir / "big.mov"
+        src_mov.write_bytes(b"mov-data")
+        observed_cross = {}
+
+        def fake_convert_video(staged_src, target_ext, **kwargs):
+            observed_cross["is_symlink"] = staged_src.is_symlink()
+            observed_cross["resolved"] = staged_src.resolve()
+            staged_src.with_suffix(".mp4").write_bytes(b"mp4-data")
+            return True, ""
+
+        with patch.object(conv, "convert_video", side_effect=fake_convert_video):
+            _, ok, err, _ = process_single_file(conv, src_mov, "MP4", output_dir=out_dir)
+        self.assertTrue(ok, err)
+        self.assertTrue(observed_cross["is_symlink"])
+        self.assertEqual(observed_cross["resolved"], src_mov.resolve())
+        self.assertEqual((out_dir / "big.mp4").read_bytes(), b"mp4-data")
+
+        src_jpg = src_dir / "photo.jpg"
+        src_jpg.write_bytes(b"original-jpg")
+        observed_same = {}
+
+        def fake_convert_image(staged_src, target_ext, **kwargs):
+            observed_same["is_symlink"] = staged_src.is_symlink()
+            staged_src.write_bytes(b"stripped-jpg")
+            return True, ""
+
+        with patch.object(conv, "convert_image", side_effect=fake_convert_image):
+            _, ok, err, _ = process_single_file(conv, src_jpg, "JPG", strip_metadata=True, output_dir=out_dir)
+        self.assertTrue(ok, err)
+        self.assertFalse(observed_same["is_symlink"])
+        self.assertEqual(src_jpg.read_bytes(), b"original-jpg")
+        self.assertEqual((out_dir / "photo.jpg").read_bytes(), b"stripped-jpg")
+
 
 class TestRunCommand(unittest.TestCase):
     def test_run_command_stdin_devnull(self):

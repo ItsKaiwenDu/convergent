@@ -12,7 +12,7 @@ from customs.run_command import run_command, send_to_trash
 from customs.file_process import prompt_move_files, is_ignored_system_file
 from customs.console import prompt_strip_metadata, prompt_video_fps, prompt_destination, flush_stdin, clean_paths
 from customs.check_deps import ensure_dependencies
-from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts
+from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
 
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff", ".bmp", ".gif"}
@@ -451,7 +451,7 @@ def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="a
                 fallback_cmd += ["-r", str(fps)]
             if strip_metadata:
                 fallback_cmd += ["-map_metadata", "-1"]
-            fallback_cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "copy", "-y", "-loglevel", "error", str(actual_output)]
+            fallback_cmd += ["-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "copy", "-y", "-loglevel", "error", str(actual_output)]
             success, error = run_command(fallback_cmd)
     elif is_pdf:
         if shutil.which("gs"):
@@ -769,7 +769,7 @@ def resize_media(paths, conv, console, get_char, get_input):
     converted_files = []
     original_resized_files = []
     
-    jobs = min(multiprocessing.cpu_count(), len(files))
+    jobs = get_optimal_workers(len(files), is_gpu_heavy=has_video)
 
     def _record_resize_success(orig_file, status_msg):
         if status_msg == "UNCHANGED_SAME_FILE":
