@@ -613,14 +613,47 @@ class TestCompressAndDecompress(unittest.TestCase):
     def test_decompress_password_support(self):
         dummy_zip = self.dir_path / "secure.zip"
         dummy_zip.touch()
+        dummy_7z = self.dir_path / "secure.7z"
+        dummy_7z.touch()
+        dummy_rar = self.dir_path / "secure.rar"
+        dummy_rar.touch()
 
-        with patch("shutil.which", return_value="/usr/bin/unzip"), \
+        with patch("shutil.which", return_value="/usr/bin/tool"), \
              patch("modules.decompress.run_command", return_value=(True, "")) as mock_cmd:
             success, _, _ = decompress.decompress(dummy_zip, output_dir=self.dir_path / "out", password="my_password")
             self.assertTrue(success)
-            cmd_args = mock_cmd.call_args[0][0]
-            self.assertIn("-P", cmd_args)
-            self.assertEqual(cmd_args[cmd_args.index("-P") + 1], "my_password")
+            self.assertIn("-Pmy_password", mock_cmd.call_args[0][0])
+
+            success2, _, _ = decompress.decompress(dummy_zip, output_dir=self.dir_path / "out2", password="-leading")
+            self.assertTrue(success2)
+            self.assertIn("-P-leading", mock_cmd.call_args[0][0])
+
+            # Without a password, pass non-interactive flags so utilities never block on /dev/tty
+            success3, _, _ = decompress.decompress(dummy_zip, output_dir=self.dir_path / "out3")
+            self.assertTrue(success3)
+            cmd3 = mock_cmd.call_args[0][0]
+            self.assertIn("-P", cmd3)
+            self.assertEqual(cmd3[cmd3.index("-P") + 1], "")
+
+            success4, _, _ = decompress.decompress(dummy_7z, output_dir=self.dir_path / "out4")
+            self.assertTrue(success4)
+            self.assertIn("-p-", mock_cmd.call_args[0][0])
+
+            success5, _, _ = decompress.decompress(dummy_rar, output_dir=self.dir_path / "out5")
+            self.assertTrue(success5)
+            self.assertIn("-p-", mock_cmd.call_args[0][0])
+
+        # Unsupported archive must not delete an existing default <stem>/ directory
+        unsupported = self.dir_path / "keepme.bin"
+        unsupported.write_bytes(b"data")
+        existing_dir = self.dir_path / "keepme"
+        existing_dir.mkdir()
+        keep_file = existing_dir / "important.txt"
+        keep_file.write_text("do not delete", encoding="utf-8")
+        with patch("modules.decompress.send_to_trash", return_value=False):
+            ok_unsup, _, _ = decompress.decompress(str(unsupported), output_dir=None)
+        self.assertFalse(ok_unsup)
+        self.assertTrue(keep_file.exists())
 
     def test_decompress_tar_zst_and_list_members(self):
         archive = self.dir_path / "bundle.tar.zst"
@@ -661,6 +694,153 @@ class TestCompressAndDecompress(unittest.TestCase):
             "        Name: sub\n        Type: Directory\n        Name: sub/b.txt\n        Type: File\n"
         )
         self.assertEqual(parsed_rar, [("sub", True), ("sub/b.txt", False)])
+
+    def test_compress_format_choice_case_insensitive(self):
+        self.assertEqual(compress.required_dependencies("zip"), ["zip"])
+        self.assertEqual(compress.required_dependencies(".tgz"), ["tar"])
+        self.assertEqual(compress.required_dependencies("7z"), ["sevenzip"])
+        self.assertEqual(compress.required_dependencies("rar"), ["rar"])
+
+        f = self.dir_path / "sample.txt"
+        f.write_text("hello", encoding="utf-8")
+        if shutil.which("zip") and shutil.which("unzip"):
+            ok, err, arch = compress.compress([str(f)], "lower_test", "zip", output_dir=str(self.dir_path))
+            self.assertTrue(ok, err)
+            self.assertTrue(Path(arch).name.endswith(".zip"))
+
+    @unittest.skipUnless(bool(shutil.which("zip") and shutil.which("unzip")), "zip/unzip required")
+    def test_e2e_zip_roundtrip_passwords_and_stale_default_cleanup(self):
+        tree = self.dir_path / "proj"
+        (tree / "nested" / "deep").mkdir(parents=True)
+        (tree / "empty_dir").mkdir()
+        (tree / "README.md").write_text("hello café 日本語\n", encoding="utf-8")
+        (tree / "nested" / "deep" / "bin.dat").write_bytes(b"\x00\xff\x10\x20" * 512)
+        (tree / "-leading_dash.txt").write_text("dash", encoding="utf-8")
+
+        # Encrypted ZIP with leading-dash password
+        ok, err, arch = compress.compress(
+            [str(tree)], "secure_dash.zip", "ZIP", password="-leading_pw!", output_dir=str(self.dir_path)
+        )
+        self.assertTrue(ok, err)
+
+        # Wrong password fails
+        ok_wrong, _, _ = decompress.decompress(str(arch), output_dir=str(self.dir_path / "wrong"), password="nope")
+        self.assertFalse(ok_wrong)
+
+        # Correct leading-dash password succeeds
+        out_ok = self.dir_path / "ok_out"
+        ok_dec, err_dec, _ = decompress.decompress(str(arch), output_dir=str(out_ok), password="-leading_pw!")
+        self.assertTrue(ok_dec, err_dec)
+        self.assertEqual((out_ok / "proj" / "README.md").read_text(encoding="utf-8"), "hello café 日本語\n")
+        self.assertEqual((out_ok / "proj" / "-leading_dash.txt").read_text(encoding="utf-8"), "dash")
+        self.assertTrue((out_ok / "proj" / "empty_dir").is_dir())
+
+        # Default output_dir=None cleans stale files even when send_to_trash returns False
+        stem_dir = self.dir_path / "secure_dash"
+        stem_dir.mkdir(exist_ok=True)
+        stale = stem_dir / "stale.txt"
+        stale.write_text("old", encoding="utf-8")
+        with patch("modules.decompress.send_to_trash", return_value=False):
+            ok_def, err_def, res_dir = decompress.decompress(str(arch), output_dir=None, password="-leading_pw!")
+        self.assertTrue(ok_def, err_def)
+        self.assertEqual(res_dir, stem_dir.resolve())
+        self.assertFalse(stale.exists())
+        self.assertTrue((stem_dir / "proj" / "README.md").exists())
+
+    @unittest.skipUnless(bool(shutil.which("tar")), "tar required")
+    def test_e2e_tar_gz_roundtrip_and_no_appledouble(self):
+        tree = self.dir_path / "tar_proj"
+        tree.mkdir()
+        f = tree / "notes.txt"
+        f.write_text("tar payload", encoding="utf-8")
+        if sys.platform == "darwin" and shutil.which("xattr"):
+            subprocess.run(["xattr", "-w", "com.apple.quarantine", "0081;00000000;Test;", str(f)], capture_output=True)
+
+        ok, err, arch = compress.compress([str(tree)], "bundle", "TAR.GZ", output_dir=str(self.dir_path))
+        self.assertTrue(ok, err)
+        members = decompress.list_archive_members(arch)
+        self.assertIsNotNone(members)
+        apple_double = [m for m, _ in members if Path(m).name.startswith("._")]
+        self.assertEqual(apple_double, [])
+
+        out_dir = self.dir_path / "tar_out"
+        ok_d, err_d, _ = decompress.decompress(str(arch), output_dir=str(out_dir))
+        self.assertTrue(ok_d, err_d)
+        self.assertEqual((out_dir / "tar_proj" / "notes.txt").read_text(encoding="utf-8"), "tar payload")
+
+    @unittest.skipUnless(bool(shutil.which("7z") or shutil.which("7zz")), "7-Zip required")
+    def test_e2e_7z_roundtrip_and_encryption(self):
+        tree = self.dir_path / "seven_proj"
+        (tree / "sub").mkdir(parents=True)
+        (tree / "sub" / "data.txt").write_text("7z secret data", encoding="utf-8")
+
+        ok, err, arch = compress.compress(
+            [str(tree)], "enc7z", "7Z", password="-7z pass!", output_dir=str(self.dir_path)
+        )
+        self.assertTrue(ok, err)
+
+        ok_none, err_none, _ = decompress.decompress(str(arch), output_dir=str(self.dir_path / "7z_none"))
+        self.assertFalse(ok_none)
+        self.assertTrue(convergent._is_password_decompress_error(arch, err_none))
+
+        ok_wrong, _, _ = decompress.decompress(str(arch), output_dir=str(self.dir_path / "7z_bad"), password="wrong")
+        self.assertFalse(ok_wrong)
+
+        out_dir = self.dir_path / "7z_ok"
+        ok_d, err_d, _ = decompress.decompress(str(arch), output_dir=str(out_dir), password="-7z pass!")
+        self.assertTrue(ok_d, err_d)
+        self.assertEqual((out_dir / "seven_proj" / "sub" / "data.txt").read_text(encoding="utf-8"), "7z secret data")
+
+    @unittest.skipUnless(bool(shutil.which("rar") and (shutil.which("unrar") or shutil.which("7z") or shutil.which("7zz"))), "rar/unrar required")
+    def test_e2e_rar_dangling_symlink_and_encryption(self):
+        tree = self.dir_path / "rar_proj"
+        tree.mkdir()
+        (tree / "good.txt").write_text("rar secret", encoding="utf-8")
+        (tree / "dangling").symlink_to("missing_target.txt")
+
+        ok, err, arch = compress.compress(
+            [str(tree)], "enc_rar", "RAR", password="-rar pass!", output_dir=str(self.dir_path)
+        )
+        self.assertTrue(ok, err)
+
+        ok_none, err_none, _ = decompress.decompress(str(arch), output_dir=str(self.dir_path / "rar_none"))
+        self.assertFalse(ok_none)
+        self.assertTrue(convergent._is_password_decompress_error(arch, err_none))
+
+        out_dir = self.dir_path / "rar_ok"
+        ok_d, err_d, _ = decompress.decompress(str(arch), output_dir=str(out_dir), password="-rar pass!")
+        self.assertTrue(ok_d, err_d)
+        self.assertEqual((out_dir / "rar_proj" / "good.txt").read_text(encoding="utf-8"), "rar secret")
+
+    @unittest.skipUnless(bool(shutil.which("zip") and shutil.which("unzip")), "zip/unzip required")
+    def test_handle_decompress_prompts_for_password_on_encrypted_archive(self):
+        src = self.dir_path / "secret.txt"
+        src.write_text("cli secret payload", encoding="utf-8")
+        ok, err, arch = compress.compress(
+            [str(src)], "cli_enc.zip", "ZIP", password="-cli_pw", output_dir=str(self.dir_path)
+        )
+        self.assertTrue(ok, err)
+
+        dest = self.dir_path / "cli_dec_out"
+        inputs = iter([str(dest), "wrong_pw", "-cli_pw"])
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=False)
+        conv = Converter()
+
+        with patch("convergent.ensure_dependencies", return_value=True), \
+             patch("convergent.prompt_move_files"):
+            res = convergent.handle_decompress(
+                conv,
+                [str(arch)],
+                test_console,
+                get_char=lambda p="": "\n",
+                get_input=lambda p="": next(inputs),
+                flush_stdin=lambda: None,
+                clean_paths=lambda raw: [raw] if raw else [],
+            )
+
+        self.assertTrue(res)
+        self.assertEqual((dest / "secret.txt").read_text(encoding="utf-8"), "cli secret payload")
 
 
 if __name__ == "__main__":

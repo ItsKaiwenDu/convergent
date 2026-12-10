@@ -7,13 +7,20 @@ from customs.run_command import run_command, send_to_trash
 
 from customs.console import console
 
+def _normalize_format_choice(format_choice):
+    fmt = str(format_choice or "").strip().upper().lstrip(".")
+    return {"TGZ": "TAR.GZ", "TBZ2": "TAR.BZ2", "TXZ": "TAR.XZ"}.get(fmt, fmt)
+
+
 def required_dependencies(format_choice):
-    if format_choice.startswith("TAR"):
+    fmt = _normalize_format_choice(format_choice)
+    if fmt.startswith("TAR"):
         return ["tar"]
-    return {"ZIP": ["zip"], "7Z": ["sevenzip"], "RAR": ["rar"]}.get(format_choice, [])
+    return {"ZIP": ["zip"], "7Z": ["sevenzip"], "RAR": ["rar"]}.get(fmt, [])
 
 
 def compress(paths, output_name, format_choice, password=None, output_dir=None, overwrite=True):
+    format_choice = _normalize_format_choice(format_choice)
     if isinstance(paths, str):
         paths = [paths]
         
@@ -134,13 +141,18 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
             if password:
                 cmd.insert(2, f"-p{password}")
         elif format_choice == "RAR":
-            cmd = ["rar", "a", str(tmp_output)] + rel_paths
+            cmd = ["rar", "a", "-ol", str(tmp_output)] + rel_paths
             if password:
                 cmd.insert(2, f"-p{password}")
         else:
             return False, f"Unsupported format: {format_choice}", None
 
-        success, error = run_command(cmd, cwd=cwd)
+        if format_choice.startswith("TAR"):
+            tar_env = os.environ.copy()
+            tar_env["COPYFILE_DISABLE"] = "1"
+            success, error = run_command(cmd, cwd=cwd, env=tar_env)
+        else:
+            success, error = run_command(cmd, cwd=cwd)
         if success and tmp_output.exists():
             try:
                 shutil.move(str(tmp_output), str(output_path))

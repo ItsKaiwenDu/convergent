@@ -516,6 +516,21 @@ def handle_compress(conv, paths, console, get_char, get_input, time):
         get_char("\nPress any key to continue...")
         return False
 
+def _is_password_decompress_error(path, error: str) -> bool:
+    ext = Path(path).suffix.lower()
+    if ext not in (".zip", ".7z", ".rar"):
+        return False
+    lowered = (error or "").lower()
+    return any(
+        token in lowered
+        for token in (
+            "password",
+            "encrypted",
+            "inappropriate ioctl",
+        )
+    )
+
+
 def handle_decompress(conv, paths, console, get_char, get_input, flush_stdin, clean_paths):
     out_dir = prompt_destination(console, get_input, flush_stdin, clean_paths)
         
@@ -530,6 +545,18 @@ def handle_decompress(conv, paths, console, get_char, get_input, flush_stdin, cl
     decompressed_dirs = []
     for path in paths:
         success, error, actual_out_dir = conv.decompress(path, out_dir)
+        if not success and _is_password_decompress_error(path, error):
+            for attempt in range(3):
+                prompt_prefix = "Wrong password. " if attempt > 0 else ""
+                pwd = get_input(
+                    f"\n{prompt_prefix}Enter password for {Path(path).name} (leave blank to skip): "
+                )
+                if not pwd:
+                    break
+                success, error, actual_out_dir = conv.decompress(path, out_dir, password=pwd)
+                if success or not _is_password_decompress_error(path, error):
+                    break
+
         if success:
             console.print(f"\n[bold green]Successfully decompressed {Path(path).name}.[/bold green]")
             decompressed_dirs.append(actual_out_dir)

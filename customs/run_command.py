@@ -57,7 +57,7 @@ def terminate_active_processes(request_id: Optional[str] = None):
         except Exception:
             pass
 
-def _execute_subprocess(cmd, cwd=None, timeout: Optional[float] = None) -> Tuple[int, str, str]:
+def _execute_subprocess(cmd, cwd=None, timeout: Optional[float] = None, env=None) -> Tuple[int, str, str]:
     """Runs a subprocess tracked in the active process registry with optional timeout."""
     if is_current_request_cancelled():
         return -1, "", "Operation cancelled."
@@ -72,6 +72,7 @@ def _execute_subprocess(cmd, cwd=None, timeout: Optional[float] = None) -> Tuple
             text=True,
             errors="replace",
             cwd=cwd,
+            env=env,
         )
         with _PROCESSES_LOCK:
             _ACTIVE_PROCESSES.add(proc)
@@ -104,7 +105,7 @@ def _execute_subprocess(cmd, cwd=None, timeout: Optional[float] = None) -> Tuple
         return -1, "", str(e)
 
 
-def run_command(cmd, cwd=None, timeout: Optional[float] = None):
+def run_command(cmd, cwd=None, timeout: Optional[float] = None, env=None):
     """
     Unified command execution utility.
     
@@ -112,11 +113,12 @@ def run_command(cmd, cwd=None, timeout: Optional[float] = None):
         cmd (list): The command to run as a list of strings.
         cwd (str, optional): The working directory to run command in.
         timeout (float, optional): Timeout in seconds before terminating the process.
+        env (dict, optional): Environment variables for the subprocess.
         
     Returns:
         tuple: (success (bool), error_message (str))
     """
-    returncode, stdout, stderr = _execute_subprocess(cmd, cwd=cwd, timeout=timeout)
+    returncode, stdout, stderr = _execute_subprocess(cmd, cwd=cwd, timeout=timeout, env=env)
     if returncode == 0:
         return True, ""
 
@@ -131,12 +133,12 @@ def run_command(cmd, cwd=None, timeout: Optional[float] = None):
     return False, err_msg
 
 
-def run_command_output(cmd, cwd=None, timeout: Optional[float] = None) -> Tuple[int, str, str]:
+def run_command_output(cmd, cwd=None, timeout: Optional[float] = None, env=None) -> Tuple[int, str, str]:
     """
     Unified command execution utility returning (returncode, stdout, stderr).
     Tracked by active processes registry and request context.
     """
-    return _execute_subprocess(cmd, cwd=cwd, timeout=timeout)
+    return _execute_subprocess(cmd, cwd=cwd, timeout=timeout, env=env)
 
 
 def send_to_trash(path):

@@ -33,14 +33,13 @@ def decompress(path, output_dir=None, password=None):
     path_obj = Path(os.path.expanduser(path)).resolve()
     if not path_obj.exists():
         return False, f"Path does not exist: {path}", None
-    
-    if not output_dir:
+
+    is_default_output_dir = not output_dir
+    if is_default_output_dir:
         output_dir = path_obj.parent / archive_stem(path_obj)
-        send_to_trash(output_dir)
     else:
         output_dir = Path(os.path.expanduser(str(output_dir))).resolve()
-        
-    output_dir.mkdir(parents=True, exist_ok=True)
+
     cwd = path_obj.parent
     
     sevenzip_exec = "7z"
@@ -54,7 +53,9 @@ def decompress(path, output_dir=None, password=None):
             return False, "Required utility 'unzip' is not installed on your system.", None
         cmd = ["unzip", "-o"]
         if password:
-            cmd.extend(["-P", str(password)])
+            cmd.append(f"-P{password}")
+        else:
+            cmd.extend(["-P", ""])
         cmd.extend([str(path_obj), "-d", str(output_dir)])
     elif ext.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tzst")):
         if not shutil.which("tar"):
@@ -72,26 +73,25 @@ def decompress(path, output_dir=None, password=None):
     elif ext.endswith(".7z"):
         if not shutil.which(sevenzip_exec):
             return False, "7-Zip is not installed on your system.\nTo install it, run:\n   brew install sevenzip", None
-        cmd = [sevenzip_exec, "x", "-y"]
-        if password:
-            cmd.append(f"-p{password}")
-        cmd.extend([str(path_obj), f"-o{str(output_dir)}"])
+        cmd = [sevenzip_exec, "x", "-y", f"-p{password}" if password else "-p-", str(path_obj), f"-o{str(output_dir)}"]
     elif ext.endswith(".rar"):
         if shutil.which("unrar"):
-            cmd = ["unrar", "x", "-o+"]
-            if password:
-                cmd.append(f"-p{password}")
-            cmd.extend([str(path_obj), f"{str(output_dir)}/"])
+            cmd = ["unrar", "x", "-o+", f"-p{password}" if password else "-p-", str(path_obj), f"{str(output_dir)}/"]
         elif shutil.which(sevenzip_exec):
-            cmd = [sevenzip_exec, "x", "-y"]
-            if password:
-                cmd.append(f"-p{password}")
-            cmd.extend([str(path_obj), f"-o{str(output_dir)}"])
+            cmd = [sevenzip_exec, "x", "-y", f"-p{password}" if password else "-p-", str(path_obj), f"-o{str(output_dir)}"]
         else:
             return False, f"Neither 'unrar' nor '{sevenzip_exec}' is installed on your system.\nTo extract RAR archives, please install 7-Zip by running:\n   brew install sevenzip", None
     else:
         return False, f"Unsupported or unknown archive format: {path_obj.name}", None
 
+    if is_default_output_dir and (output_dir.exists() or output_dir.is_symlink()):
+        if not send_to_trash(output_dir):
+            if output_dir.is_symlink() or output_dir.is_file():
+                output_dir.unlink()
+            elif output_dir.is_dir():
+                shutil.rmtree(output_dir)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
     success, error = run_command(cmd, cwd=cwd)
     return success, error, output_dir
 
