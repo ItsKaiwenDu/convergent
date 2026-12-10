@@ -1683,23 +1683,24 @@ class TestMCPSpecializedTools(unittest.TestCase):
         wav_file.touch()
 
         call_count = [0]
+        audio_cmds = []
 
         def fake_audio_run_cmd(cmd, **kwargs):
             call_count[0] += 1
-            if call_count[0] == 1:
-                Path(cmd[-1]).touch()
-                return True, ""
+            audio_cmds.append(cmd)
             return False, "Target blocked by directory"
 
         with patch("convergent.ensure_dependencies", return_value=True), \
              patch("modules.split.get_media_duration", return_value=60.0), \
              patch("modules.split.run_command", side_effect=fake_audio_run_cmd):
             res = split(str(wav_file), mode="parts", num_parts=2)
-            self.assertTrue(res["success"])
-            self.assertTrue(res.get("partial_success", False))
+            self.assertFalse(res["success"])
+            self.assertEqual(call_count[0], 1)
+            self.assertEqual(audio_cmds[0][audio_cmds[0].index("-f") + 1], "segment")
             self.assertEqual(len(res.get("failed_parts", [])), 1)
-            self.assertEqual(res["failed_parts"][0]["part"], 2)
+            self.assertEqual(res["failed_parts"][0]["part"], 1)
             self.assertIn("Target blocked by directory", res["failed_parts"][0]["error"])
+            self.assertIn("Target blocked by directory", res["error"])
 
         gif_file = self.dir_path / "anim.gif"
         gif_file.touch()
