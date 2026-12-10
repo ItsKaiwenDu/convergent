@@ -724,21 +724,89 @@ class TestDocumentsAndPDF(unittest.TestCase):
             self.assertTrue(len(resource_arg) > 0)
             self.assertEqual(resource_arg[0], f"--resource-path={html_file.parent.resolve()}")
 
-    def test_doc_libreoffice_empty_output_falls_back_to_pandoc(self):
+    def test_doc_libreoffice_uses_isolated_profile_and_retries_transient_empty_output(self):
         docx_file = self.dir_path / "sample.docx"
         docx_file.write_bytes(b"dummy docx")
 
+        soffice_cmds = []
+        pandoc_called = []
+
         def fake_run_cmd(cmd, cwd=None):
             if cmd[0] == "soffice" or cmd[0].endswith("soffice"):
+                soffice_cmds.append(cmd)
+                if len(soffice_cmds) == 2:
+                    outdir = Path(cmd[cmd.index("--outdir") + 1])
+                    src = Path(cmd[-1])
+                    (outdir / f"{src.stem}.pdf").write_bytes(b"%PDF-1.4\nlibreoffice\n")
                 return True, ""
             if "pandoc" in cmd[0]:
-                out_idx = cmd.index("-o") + 1
-                Path(cmd[out_idx]).touch()
+                pandoc_called.append(cmd)
                 return True, ""
             return False, "unknown"
 
         with patch("modules.doc._get_soffice_path", return_value="soffice"), \
              patch("modules.doc.run_command", side_effect=fake_run_cmd):
+            success, err = doc.convert_office(docx_file, "PDF")
+            self.assertTrue(success, err)
+            self.assertEqual(len(soffice_cmds), 2)
+            self.assertEqual(pandoc_called, [])
+            profiles = []
+            for cmd in soffice_cmds:
+                self.assertIn("--headless", cmd)
+                self.assertIn("--norestore", cmd)
+                self.assertIn("--nodefault", cmd)
+                self.assertIn("--nofirststartwizard", cmd)
+                prof_args = [a for a in cmd if a.startswith("-env:UserInstallation=file://")]
+                self.assertEqual(len(prof_args), 1)
+                profiles.append(prof_args[0])
+            self.assertNotEqual(profiles[0], profiles[1])
+            self.assertTrue((self.dir_path / "sample.pdf").exists())
+
+    def test_doc_libreoffice_persistent_failure_does_not_fallback_to_pandoc(self):
+        docx_file = self.dir_path / "sample.docx"
+        docx_file.write_bytes(b"dummy docx")
+
+        soffice_calls = 0
+        pandoc_called = False
+
+        def fake_run_cmd(cmd, cwd=None):
+            nonlocal soffice_calls, pandoc_called
+            if cmd[0] == "soffice" or cmd[0].endswith("soffice"):
+                soffice_calls += 1
+                return True, ""
+            if "pandoc" in cmd[0]:
+                pandoc_called = True
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_bytes(b"%PDF-1.4\ntypst\n")
+                return True, ""
+            return False, "unknown"
+
+        with patch("modules.doc._get_soffice_path", return_value="soffice"), \
+             patch("modules.doc.run_command", side_effect=fake_run_cmd):
+            success, err = doc.convert_office(docx_file, "PDF")
+            self.assertFalse(success)
+            self.assertEqual(soffice_calls, 2)
+            self.assertFalse(pandoc_called)
+            self.assertIn("LibreOffice", err)
+            self.assertFalse((self.dir_path / "sample.pdf").exists())
+
+    def test_doc_without_libreoffice_requires_libreoffice_and_direct_call_falls_back(self):
+        docx_file = self.dir_path / "sample.docx"
+        docx_file.write_bytes(b"dummy docx")
+
+        def fake_run_cmd(cmd, cwd=None):
+            if "pandoc" in cmd[0]:
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_bytes(b"%PDF-1.4\ntypst\n")
+                return True, ""
+            return False, "unknown"
+
+        with patch("modules.doc._get_soffice_path", return_value=None), \
+             patch("shutil.which", return_value="/usr/bin/fake"), \
+             patch("modules.doc.run_command", side_effect=fake_run_cmd):
+            self.assertEqual(doc.required_dependencies("DOCX", "PDF"), ["libreoffice"])
+            self.assertEqual(doc.required_dependencies("RTF", "PDF"), ["libreoffice"])
+            self.assertEqual(doc.required_dependencies("PPTX", "PDF"), ["libreoffice"])
             success, _ = doc.convert_office(docx_file, "PDF")
             self.assertTrue(success)
             self.assertTrue((self.dir_path / "sample.pdf").exists())
@@ -1171,6 +1239,33 @@ class TestConversionsIntegration(unittest.TestCase):
         self.assertTrue(pdf_out.exists())
         self.assertGreater(pdf_out.stat().st_size, 100)
         self.assertTrue(pdf_out.read_bytes().startswith(b"%PDF-"))
+
+    @unittest.skipUnless(
+        bool(doc._get_soffice_path() and shutil.which("pandoc")),
+        "LibreOffice and Pandoc required for parallel DOCX to PDF test",
+    )
+    def test_docx_to_pdf_parallel_batch_uses_libreoffice_real(self):
+        import concurrent.futures
+
+        docx_files = []
+        for idx in range(4):
+            txt = self.dir_path / f"batch_{idx}.txt"
+            txt.write_text(f"Parallel DOCX test document {idx}\nSecond paragraph.\n")
+            ok, err = self.conv.convert_txt(txt, "DOCX")
+            self.assertTrue(ok, f"TXT to DOCX failed: {err}")
+            docx_files.append(self.dir_path / f"batch_{idx}.docx")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(lambda p: self.conv.convert_office(p, "PDF"), docx_files))
+
+        for idx, (ok, err) in enumerate(results):
+            self.assertTrue(ok, f"Parallel DOCX to PDF failed for item {idx}: {err}")
+            pdf_out = self.dir_path / f"batch_{idx}.pdf"
+            self.assertTrue(pdf_out.exists())
+            pdf_bytes = pdf_out.read_bytes()
+            self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+            self.assertIn(b"LibreOffice", pdf_bytes)
+            self.assertNotIn(b"Typst", pdf_bytes)
 
 
 if __name__ == "__main__":

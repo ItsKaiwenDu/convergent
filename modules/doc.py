@@ -1,9 +1,11 @@
+import os
 import subprocess
 import shutil
 import sys
+import threading
 import uuid
 from pathlib import Path
-from customs.run_command import run_command
+from customs.run_command import run_command, is_current_request_cancelled
 
 def required_dependencies(source_format, target_format, md_pdf_mode=None, **options):
     if source_format == "MD":
@@ -29,8 +31,6 @@ def required_dependencies(source_format, target_format, md_pdf_mode=None, **opti
         return [] if _get_soffice_path() and not shutil.which("pandoc") else ["pandoc"]
     if target_format == "PDF" or source_format == "PPTX":
         if _get_soffice_path():
-            return []
-        if source_format != "PPTX" and shutil.which("pandoc") and (shutil.which("typst") or shutil.which("pdflatex")):
             return []
         return ["libreoffice"]
     return [] if _get_soffice_path() and not shutil.which("pandoc") else ["pandoc"]
@@ -70,6 +70,7 @@ def convert_with_temp_files(source, output, run_conv_fn):
             pass
 
 _libreoffice_warned = False
+_LO_SEMAPHORE = threading.BoundedSemaphore(min(4, os.cpu_count() or 4))
 
 def _get_soffice_path():
     if sys.platform == "darwin":
@@ -78,27 +79,75 @@ def _get_soffice_path():
             return app_path
     return shutil.which("soffice") or shutil.which("libreoffice")
 
+def _run_libreoffice(temp_src, temp_out, convert_to, cwd=None, retries=1):
+    """
+    Runs headless LibreOffice with an isolated per-invocation UserInstallation
+    profile URI, bounded concurrency, and automatic retry on transient failure.
+    """
+    soffice_path = _get_soffice_path()
+    if not soffice_path:
+        return False, "LibreOffice not found."
+
+    outdir = str(temp_out.parent)
+    expected_ext = convert_to.split(":", 1)[0].lower()
+    lo_out = temp_out.parent / f"{temp_src.stem}.{expected_ext}"
+    last_err = ""
+
+    for _attempt in range(retries + 1):
+        if is_current_request_cancelled():
+            return False, "Operation cancelled."
+
+        if lo_out.exists() and lo_out != temp_src:
+            try:
+                lo_out.unlink()
+            except OSError:
+                pass
+
+        prof_dir = temp_out.parent / f".lo_prof_{uuid.uuid4().hex[:8]}"
+        cmd = [
+            soffice_path,
+            f"-env:UserInstallation={prof_dir.resolve().as_uri()}",
+            "--headless",
+            "--norestore",
+            "--nodefault",
+            "--nofirststartwizard",
+            "--convert-to", convert_to,
+            "--outdir", outdir,
+            str(temp_src),
+        ]
+        try:
+            with _LO_SEMAPHORE:
+                success, err = run_command(cmd, cwd=cwd)
+        finally:
+            shutil.rmtree(prof_dir, ignore_errors=True)
+
+        if success:
+            if lo_out.exists() and lo_out.stat().st_size > 0:
+                if lo_out != temp_out:
+                    shutil.move(str(lo_out), str(temp_out))
+                return True, ""
+            last_err = err or "LibreOffice exited without producing an output file."
+        else:
+            last_err = err or "LibreOffice conversion failed."
+
+        if is_current_request_cancelled():
+            return False, "Operation cancelled."
+
+    return False, last_err
+
 def convert_office(source, target_ext):
     target_upper = target_ext.upper()
     if target_upper == "PDF":
         output = source.with_suffix(".pdf")
+        has_libreoffice = bool(_get_soffice_path())
         
         def run_conv(temp_src, temp_out):
-            # Try LibreOffice first for high-fidelity conversion
-            soffice_path = _get_soffice_path()
-            if soffice_path:
-                outdir = str(temp_out.parent)
-                success, err = run_command([soffice_path, "--headless", "--convert-to", "pdf", "--outdir", outdir, str(temp_src)])
-                if success:
-                    lo_out = temp_out.parent / f"{temp_src.stem}.pdf"
-                    if lo_out.exists() and lo_out.stat().st_size > 0:
-                        if lo_out != temp_out:
-                            shutil.move(str(lo_out), str(temp_out))
-                        return True, ""
-                # If LibreOffice failed or produced no output, fall back to pandoc
+            # Use LibreOffice whenever installed; never silently degrade to Pandoc+Typst
+            if _get_soffice_path():
+                return _run_libreoffice(temp_src, temp_out, "pdf")
                 
             global _libreoffice_warned
-            if not soffice_path and not _libreoffice_warned:
+            if not _libreoffice_warned:
                 _libreoffice_warned = True
                 try:
                     from customs.console import console
@@ -126,10 +175,16 @@ def convert_office(source, target_ext):
         success, err = convert_with_temp_files(source, output, run_conv)
         if success:
             return True, ""
+
+        if has_libreoffice:
+            return False, (
+                f"Failed to convert {source.suffix[1:].upper()} to PDF with LibreOffice.\n"
+                f"Error details: {err}"
+            )
             
         return False, (
             f"Failed to convert {source.suffix[1:].upper()} to PDF.\n"
-            "This usually requires 'libreoffice' or 'pandoc' and a PDF engine like 'typst' or 'pdflatex' (LaTeX).\n"
+            "This requires 'libreoffice' for high-fidelity Office document conversion.\n"
             "Install LibreOffice via: brew install --cask libreoffice\n"
             f"Error details: {err}"
         )
@@ -144,16 +199,10 @@ def convert_office(source, target_ext):
                 return True, ""
 
             # Fallback to LibreOffice headless
-            soffice_path = _get_soffice_path()
-            if soffice_path:
-                outdir = str(temp_out.parent)
-                success_lo, err_lo = run_command([soffice_path, "--headless", "--convert-to", "html", "--outdir", outdir, str(temp_src)])
+            if _get_soffice_path():
+                success_lo, err_lo = _run_libreoffice(temp_src, temp_out, "html")
                 if success_lo:
-                    lo_out = temp_out.parent / f"{temp_src.stem}.html"
-                    if lo_out.exists() and lo_out.stat().st_size > 0:
-                        if lo_out != temp_out:
-                            shutil.move(str(lo_out), str(temp_out))
-                        return True, ""
+                    return True, ""
                 return False, err_lo or err or "LibreOffice produced no output HTML file"
             return False, err
 
@@ -273,27 +322,10 @@ def convert_html(source, target_ext, **kwargs):
                 except Exception:
                     pass
 
-            soffice_path = _get_soffice_path()
-            if soffice_path:
-                outdir = str(temp_out.parent)
-                prof_dir = temp_out.parent / f".lo_prof_{uuid.uuid4().hex[:8]}"
-                cmd = [
-                    soffice_path,
-                    f"-env:UserInstallation=file://{prof_dir}",
-                    "--headless",
-                    "--convert-to", "pdf:writer_web_pdf_Export",
-                    "--outdir", outdir,
-                    str(temp_src)
-                ]
-                success_lo, err_lo = run_command(cmd, cwd=res_path)
-                if prof_dir.exists():
-                    shutil.rmtree(prof_dir, ignore_errors=True)
+            if _get_soffice_path():
+                success_lo, _ = _run_libreoffice(temp_src, temp_out, "pdf:writer_web_pdf_Export", cwd=res_path)
                 if success_lo:
-                    lo_out = temp_out.parent / f"{temp_src.stem}.pdf"
-                    if lo_out.exists() and lo_out != temp_out:
-                        shutil.move(str(lo_out), str(temp_out))
-                    if temp_out.exists() and temp_out.stat().st_size > 0:
-                        return True, ""
+                    return True, ""
 
             chrome_path = _get_chrome_path()
             if chrome_path:
@@ -355,15 +387,9 @@ def convert_html(source, target_ext, **kwargs):
                 return True, ""
 
             # Fallback to LibreOffice headless
-            soffice_path = _get_soffice_path()
-            if soffice_path:
-                fmt_opt = target_ext.lower()
-                outdir = str(temp_out.parent)
-                success_lo, err_lo = run_command([soffice_path, "--headless", "--convert-to", fmt_opt, "--outdir", outdir, str(temp_src)])
+            if _get_soffice_path():
+                success_lo, err_lo = _run_libreoffice(temp_src, temp_out, target_ext.lower())
                 if success_lo:
-                    lo_out = temp_out.parent / f"{temp_src.stem}.{fmt_opt}"
-                    if lo_out.exists() and lo_out != temp_out:
-                        shutil.move(str(lo_out), str(temp_out))
                     return True, ""
                 return False, err_lo or err
             return False, err
@@ -413,27 +439,10 @@ def convert_txt(source, target_ext, md_pdf_mode=None, **kwargs):
                     return True, ""
 
                 # Try LibreOffice headless
-                soffice_path = _get_soffice_path()
-                if soffice_path:
-                    outdir = str(temp_out.parent)
-                    prof_dir = temp_out.parent / f".lo_prof_{uuid.uuid4().hex[:8]}"
-                    cmd = [
-                        soffice_path,
-                        f"-env:UserInstallation=file://{prof_dir}",
-                        "--headless",
-                        "--convert-to", "pdf",
-                        "--outdir", outdir,
-                        str(temp_src)
-                    ]
-                    success_lo, err_lo = run_command(cmd, cwd=res_path)
-                    if prof_dir.exists():
-                        shutil.rmtree(prof_dir, ignore_errors=True)
+                if _get_soffice_path():
+                    success_lo, _ = _run_libreoffice(temp_src, temp_out, "pdf", cwd=res_path)
                     if success_lo:
-                        lo_out = temp_out.parent / f"{temp_src.stem}.pdf"
-                        if lo_out.exists() and lo_out != temp_out:
-                            shutil.move(str(lo_out), str(temp_out))
-                        if temp_out.exists() and temp_out.stat().st_size > 0:
-                            return True, ""
+                        return True, ""
 
                 # Fallback to cupsfilter on macOS
                 if sys.platform == "darwin" and Path("/usr/sbin/cupsfilter").exists():
@@ -465,27 +474,10 @@ def convert_txt(source, target_ext, md_pdf_mode=None, **kwargs):
                 return True, ""
 
             # Fallback to LibreOffice headless
-            soffice_path = _get_soffice_path()
-            if soffice_path:
-                outdir = str(temp_out.parent)
-                prof_dir = temp_out.parent / f".lo_prof_{uuid.uuid4().hex[:8]}"
-                cmd = [
-                    soffice_path,
-                    f"-env:UserInstallation=file://{prof_dir}",
-                    "--headless",
-                    "--convert-to", "html",
-                    "--outdir", outdir,
-                    str(temp_src)
-                ]
-                success_lo, err_lo = run_command(cmd, cwd=res_path)
-                if prof_dir.exists():
-                    shutil.rmtree(prof_dir, ignore_errors=True)
+            if _get_soffice_path():
+                success_lo, _ = _run_libreoffice(temp_src, temp_out, "html", cwd=res_path)
                 if success_lo:
-                    lo_out = temp_out.parent / f"{temp_src.stem}.html"
-                    if lo_out.exists() and lo_out != temp_out:
-                        shutil.move(str(lo_out), str(temp_out))
-                    if temp_out.exists() and temp_out.stat().st_size > 0:
-                        return True, ""
+                    return True, ""
 
             return False, f"TXT to HTML requires 'pandoc' or 'libreoffice'.\nInstall via: brew install pandoc\nError details: {err}"
 
@@ -520,28 +512,10 @@ def convert_txt(source, target_ext, md_pdf_mode=None, **kwargs):
                 return True, ""
 
             # Fallback to LibreOffice headless
-            soffice_path = _get_soffice_path()
-            if soffice_path:
-                fmt_opt = target_ext.lower()
-                outdir = str(temp_out.parent)
-                prof_dir = temp_out.parent / f".lo_prof_{uuid.uuid4().hex[:8]}"
-                cmd = [
-                    soffice_path,
-                    f"-env:UserInstallation=file://{prof_dir}",
-                    "--headless",
-                    "--convert-to", fmt_opt,
-                    "--outdir", outdir,
-                    str(temp_src)
-                ]
-                success_lo, err_lo = run_command(cmd, cwd=res_path)
-                if prof_dir.exists():
-                    shutil.rmtree(prof_dir, ignore_errors=True)
+            if _get_soffice_path():
+                success_lo, err_lo = _run_libreoffice(temp_src, temp_out, target_ext.lower(), cwd=res_path)
                 if success_lo:
-                    lo_out = temp_out.parent / f"{temp_src.stem}.{fmt_opt}"
-                    if lo_out.exists() and lo_out != temp_out:
-                        shutil.move(str(lo_out), str(temp_out))
-                    if temp_out.exists() and temp_out.stat().st_size > 0:
-                        return True, ""
+                    return True, ""
                 return False, err_lo or err
             return False, err
 
