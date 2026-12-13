@@ -957,6 +957,8 @@ def combine_office(paths, file_type, output_path=None, interactive=True):
             dest_path = _resolve_interactive_combine_dest(output_path, base_dir, "combined.pdf", ".pdf", "PDF")
         else:
             dest_path = resolve_output_path(output_path, base_dir, "combined.pdf")
+        if dest_path.suffix.lower() != ".pdf":
+            dest_path = dest_path.with_suffix(".pdf")
 
         dest_path_resolved = dest_path.resolve()
         if any(of.resolve() == dest_path_resolved for of in office_files):

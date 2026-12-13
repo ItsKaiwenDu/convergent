@@ -259,6 +259,84 @@ class TestImageAndOCR(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("Freetype font missing for SVG <text>", err)
 
+    def test_svg_missing_size_retries_with_inferred_size(self):
+        svg = self.dir_path / "nosize.svg"
+        svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" height="800"></svg>', encoding="utf-8")
+        out_png = self.dir_path / "nosize.png"
+        calls = []
+
+        def fake_run(cmd, cwd=None):
+            calls.append(cmd)
+            if "-size" not in cmd:
+                return False, "magick: must specify image size `tmp.svg' @ error/mvg.c/ReadMVGImage/187."
+            out_png.write_bytes(b"png")
+            return True, ""
+
+        with patch("modules.image.shutil.which", side_effect=lambda c: "/usr/bin/magick" if c == "magick" else None), \
+             patch("modules.image.run_command", side_effect=fake_run):
+            ok, err = image.convert_image(svg, "PNG")
+        self.assertTrue(ok, err)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("-size", calls[1])
+        self.assertIn("800x800", calls[1])
+
+    def test_raw_to_heic_uses_sips_temp_png_bridge(self):
+        raw_dng = self.dir_path / "sample.dng"
+        raw_dng.write_bytes(b"fake-dng")
+        out_heic = self.dir_path / "sample.heic"
+        cmds = []
+
+        def fake_run(cmd, cwd=None):
+            cmds.append(cmd)
+            Path(cmd[-1]).write_bytes(b"fake-bytes")
+            return True, ""
+
+        with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("sips", "magick") else None), \
+             patch("modules.image.run_command", side_effect=fake_run):
+            ok, err = image.convert_image(raw_dng, "HEIC", strip_metadata=False)
+        self.assertTrue(ok, err)
+        self.assertEqual(cmds[0][0], "sips")
+        self.assertEqual(cmds[1][0], "magick")
+        self.assertEqual(Path(cmds[1][-1]), out_heic)
+
+    def test_exif_orientation_prefers_magick_auto_orient_when_available(self):
+        src_jpg = self.dir_path / "rotated.jpg"
+        src_jpg.write_bytes(b"fake jpg")
+        expected_png = self.dir_path / "rotated.png"
+        cmds = []
+
+        def fake_run(cmd, cwd=None):
+            cmds.append(cmd)
+            expected_png.write_bytes(b"png")
+            return True, ""
+
+        mock_proc = MagicMock(stdout="  orientation: 6\n")
+        with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("sips", "magick") else None), \
+             patch("modules.image.subprocess.run", return_value=mock_proc), \
+             patch("modules.image.run_command", side_effect=fake_run):
+            ok, err = image.convert_image(src_jpg, "PNG", strip_metadata=False)
+        self.assertTrue(ok, err)
+        self.assertEqual(cmds[0][0], "magick")
+        self.assertIn("-auto-orient", cmds[0])
+        self.assertNotIn("-strip", cmds[0])
+
+    def test_read_jpeg_exif_orientation_parses_ifd0_tag(self):
+        import struct
+        # Minimal JPEG with APP1 Exif II header and Orientation=6 (0x0112)
+        tiff = (
+            b"II" + struct.pack("<HI", 42, 8)
+            + struct.pack("<H", 1)
+            + struct.pack("<HHII", 0x0112, 3, 1, 6)
+            + struct.pack("<I", 0)
+        )
+        app1_payload = b"Exif\x00\x00" + tiff
+        jpeg_bytes = b"\xff\xd8\xff\xe1" + struct.pack(">H", len(app1_payload) + 2) + app1_payload + b"\xff\xd9"
+        p = self.dir_path / "orient6.jpg"
+        p.write_bytes(jpeg_bytes)
+        self.assertEqual(image._read_jpeg_exif_orientation(p), 6)
+
     def test_ocr_tesseract_and_gs_use_resolved_paths(self):
         real_dir = self.dir_path / "real_dir"
         real_dir.mkdir()
@@ -976,6 +1054,29 @@ class TestDocumentsAndPDF(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("Ghostscript generated no page images", err)
 
+    def test_pdf_to_images_resolves_symlinked_output_dir_for_gs_safer(self):
+        real_parent = self.dir_path / "real_out"
+        real_parent.mkdir()
+        link_parent = self.dir_path / "link_out"
+        link_parent.symlink_to(real_parent)
+        dummy_pdf = self.dir_path / "doc.pdf"
+        dummy_pdf.write_bytes(b"%PDF-1.4\n")
+        captured_cmds = []
+
+        def fake_gs(cmd, cwd=None):
+            captured_cmds.append(cmd)
+            out_arg = next(a for a in cmd if a.startswith("-sOUTPUTFILE="))
+            out_path = Path(out_arg.split("=", 1)[1].replace("%03d", "001"))
+            out_path.write_bytes(b"jpg")
+            return True, ""
+
+        with patch("modules.pdf_manip.run_command", side_effect=fake_gs):
+            ok, err = pdf_manip.convert_pdf_to_image(str(dummy_pdf), "jpg", output_dir=str(link_parent))
+        self.assertTrue(ok, err)
+        permit_write = next(a for a in captured_cmds[0] if a.startswith("--permit-file-write=")).split("=", 1)[1]
+        out_file = next(a for a in captured_cmds[0] if a.startswith("-sOUTPUTFILE=")).split("=", 1)[1]
+        self.assertTrue(out_file.startswith(permit_write[:-1]))
+
 
 class TestSTT(unittest.TestCase):
     def setUp(self):
@@ -1034,6 +1135,29 @@ class TestSTT(unittest.TestCase):
     def test_stt_normalize_model_name_turbo_aliases(self):
         self.assertEqual(stt_mod.normalize_model_name("large-v3-turbo"), "turbo")
         self.assertEqual(stt_mod.normalize_model_name("large-turbo"), "turbo")
+
+    def test_stt_retries_with_no_gpu_on_metal_failure(self):
+        audio_file = self.dir_path / "speech.wav"
+        audio_file.write_bytes(b"RIFF" + b"\x00" * 36)
+        whisper_cmds = []
+
+        def fake_run(cmd, cwd=None):
+            whisper_cmds.append(cmd)
+            if "-ng" not in cmd:
+                return False, "Process terminated by signal 11: ggml_metal_buffer_init failed"
+            of_idx = cmd.index("-of")
+            Path(cmd[of_idx + 1] + ".txt").write_text("Fallback CPU transcript", encoding="utf-8")
+            return True, ""
+
+        with patch("modules.stt.find_whisper_binary", return_value="/bin/whisper-cli"), \
+             patch("modules.stt.extract_audio_for_stt", return_value=audio_file), \
+             patch("modules.stt.get_model_path", return_value=self.dir_path / "model.bin"), \
+             patch("modules.stt.run_command", side_effect=fake_run):
+            ok, err = stt_mod.convert_audio_to_text(audio_file, "TXT", model="base")
+        self.assertTrue(ok, err)
+        self.assertEqual(len(whisper_cmds), 2)
+        self.assertIn("-ng", whisper_cmds[1])
+        self.assertEqual((self.dir_path / "speech.txt").read_text(encoding="utf-8"), "Fallback CPU transcript")
 
 
 class TestConversionsIntegration(unittest.TestCase):

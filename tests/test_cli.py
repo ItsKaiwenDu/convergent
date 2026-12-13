@@ -177,6 +177,23 @@ class TestCLIFlags(unittest.TestCase):
                 main()
         self.assertEqual(result.exception.code, 1)
 
+    def test_cli_skip_existing_outputs_exits_zero_without_failures(self):
+        from convergent import main
+
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "sample.png"
+            src.write_bytes(b"png")
+
+            def fake_process(*args, **kwargs):
+                kwargs["skipped_out_list"].append(str(src.with_suffix(".jpg")))
+                return []
+
+            with patch("sys.argv", ["convergent.py", "--from", "PNG", "--to", "JPG", "--path", str(src), "--skip"]), \
+                 patch("convergent.Converter.process", side_effect=fake_process):
+                with self.assertRaises(SystemExit) as result:
+                    main()
+            self.assertEqual(result.exception.code, 0)
+
 
 class TestCLIFlow(unittest.TestCase):
     def setUp(self):

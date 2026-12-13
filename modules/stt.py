@@ -327,6 +327,20 @@ def convert_audio_to_text(
             cmd.extend(["-l", language.lower()])
 
         success, err_msg = run_command(cmd)
+        if (
+            not success
+            and not is_current_request_cancelled()
+            and "-ng" not in cmd
+            and "--no-gpu" not in cmd
+        ):
+            lowered_err = (err_msg or "").lower()
+            if any(tok in lowered_err for tok in ("metal", "ggml_metal", "signal 11", "signal 6", "gpu", "cuda", "vulkan", "opencl")):
+                for partial in temp_out_dir.glob("*"):
+                    try:
+                        partial.unlink()
+                    except OSError:
+                        pass
+                success, err_msg = run_command(cmd + ["-ng"])
         if not success:
             return False, f"Whisper transcription failed: {err_msg}"
 

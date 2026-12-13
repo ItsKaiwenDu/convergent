@@ -35,6 +35,8 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
 
     if format_choice == "ZIP" and not output_name.lower().endswith(".zip"):
         output_name += ".zip"
+    elif format_choice == "TAR" and not output_name.lower().endswith(".tar"):
+        output_name += ".tar"
     elif format_choice == "TAR.GZ" and not (output_name.lower().endswith(".tar.gz") or output_name.lower().endswith(".tgz")):
         output_name += ".tar.gz"
     elif format_choice == "TAR.BZ2" and not (output_name.lower().endswith(".tar.bz2") or output_name.lower().endswith(".tbz2")):
@@ -109,6 +111,7 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
 
         required_exec = {
             "ZIP": "zip",
+            "TAR": "tar",
             "TAR.GZ": "tar",
             "TAR.BZ2": "tar",
             "TAR.XZ": "tar",
@@ -130,6 +133,8 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
                 cmd = ["zip", "-P", password, "-r", str(tmp_output)] + rel_paths
             else:
                 cmd = ["zip", "-r", str(tmp_output)] + rel_paths
+        elif format_choice == "TAR":
+            cmd = ["tar", "-cf", str(tmp_output), "--"] + rel_paths
         elif format_choice == "TAR.GZ":
             cmd = ["tar", "-czf", str(tmp_output), "--"] + rel_paths
         elif format_choice == "TAR.BZ2":

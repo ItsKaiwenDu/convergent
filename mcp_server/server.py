@@ -1591,18 +1591,18 @@ def split(
 def compress(
     file_paths: List[str],
     output_name: str = "archive.zip",
-    format: Annotated[Literal["ZIP", "TAR.GZ", "TAR.BZ2", "TAR.XZ", "7Z", "RAR"], BeforeValidator(_normalize_compress_format)] = "ZIP",
+    format: Annotated[Literal["ZIP", "TAR", "TAR.GZ", "TAR.BZ2", "TAR.XZ", "7Z", "RAR"], BeforeValidator(_normalize_compress_format)] = "ZIP",
     password: Optional[str] = None,
     output_dir: Optional[str] = None,
     overwrite: bool = True,
 ) -> Dict[str, Any]:
     """
-    Compress files or directories into an archive (ZIP, TAR.GZ, TAR.BZ2, TAR.XZ, 7Z, RAR).
+    Compress files or directories into an archive (ZIP, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, 7Z, RAR).
 
     Args:
         file_paths: List of file or folder paths to compress.
         output_name: Resulting archive filename (e.g. 'archive.zip', 'backup.tar.gz').
-        format: Archive format ('ZIP', 'TAR.GZ', 'TAR.BZ2', 'TAR.XZ', '7Z', 'RAR'). Default 'ZIP'.
+        format: Archive format ('ZIP', 'TAR', 'TAR.GZ', 'TAR.BZ2', 'TAR.XZ', '7Z', 'RAR'). Default 'ZIP'.
         password: Optional encryption password for ZIP, 7Z, or RAR archives.
         output_dir: Destination directory for archive.
         overwrite: Overwrite existing destination archive file. Default True.

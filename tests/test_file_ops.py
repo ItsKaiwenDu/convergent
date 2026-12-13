@@ -314,6 +314,29 @@ class TestCombine(unittest.TestCase):
             self.assertEqual(mock_run.call_args_list[0][0][0][0], "gs")
             self.assertEqual(mock_run.call_args_list[1][0][0][0], "gs")
 
+    def test_combine_office_normalizes_non_pdf_output_extension(self):
+        d1 = self.dir_path / "a.docx"
+        d2 = self.dir_path / "b.docx"
+        d1.write_bytes(b"docx1")
+        d2.write_bytes(b"docx2")
+
+        def fake_convert_office(src, target_ext):
+            Path(src).with_suffix(".pdf").write_bytes(b"%PDF-1.4\n")
+            return True, ""
+
+        def fake_gs(cmd, cwd=None):
+            out_arg = next(a for a in cmd if a.startswith("-sOUTPUTFILE="))
+            Path(out_arg.split("=", 1)[1]).write_bytes(b"%PDF-1.4\nmerged")
+            return True, ""
+
+        with patch("modules.doc.convert_office", side_effect=fake_convert_office), \
+             patch("modules.combine.get_pdf_page_count", return_value=1), \
+             patch("modules.combine.run_command", side_effect=fake_gs):
+            out_path = combine.combine_docx([str(d1), str(d2)], output_path=str(self.dir_path / "merged.docx"), interactive=False)
+        self.assertIsNotNone(out_path)
+        self.assertEqual(Path(out_path).suffix.lower(), ".pdf")
+        self.assertTrue(Path(out_path).exists())
+
 
 class TestSplit(unittest.TestCase):
     def setUp(self):
@@ -841,6 +864,20 @@ class TestCompressAndDecompress(unittest.TestCase):
 
         self.assertTrue(res)
         self.assertEqual((dest / "secret.txt").read_text(encoding="utf-8"), "cli secret payload")
+
+    @unittest.skipUnless(bool(shutil.which("tar")), "tar required")
+    def test_e2e_tar_compress_and_decompress_roundtrip(self):
+        tree = self.dir_path / "plain_tar_proj"
+        tree.mkdir()
+        (tree / "hello.txt").write_text("uncompressed tar payload", encoding="utf-8")
+
+        ok, err, arch = compress.compress([str(tree)], "bundle", "TAR", output_dir=str(self.dir_path))
+        self.assertTrue(ok, err)
+        self.assertTrue(str(arch).endswith(".tar"))
+        out_dir = self.dir_path / "plain_tar_out"
+        ok_d, err_d, _ = decompress.decompress(str(arch), output_dir=str(out_dir))
+        self.assertTrue(ok_d, err_d)
+        self.assertEqual((out_dir / "plain_tar_proj" / "hello.txt").read_text(encoding="utf-8"), "uncompressed tar payload")
 
 
 if __name__ == "__main__":

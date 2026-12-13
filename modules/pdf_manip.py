@@ -65,7 +65,7 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
     output_dir.mkdir(parents=True, exist_ok=True)
     
     target_ext = target_ext.lower()
-    staging_dir = output_dir / f".tmp_staging_{uuid.uuid4().hex[:8]}"
+    staging_dir = (output_dir / f".tmp_staging_{uuid.uuid4().hex[:8]}").resolve()
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     device = "jpeg" if target_ext == "jpg" else "tiff24nc" if target_ext == "tif" else "bmp16m" if target_ext == "bmp" else "png16m"
@@ -78,7 +78,7 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
         "-dBATCH", 
         "-dSAFER",
         f"--permit-file-read={path_obj.resolve()}",
-        f"--permit-file-write={staging_dir.resolve()}/*",
+        f"--permit-file-write={staging_dir}/*",
         "-sDEVICE=" + device, 
         f"-r{dpi_val}", 
         f"-sOUTPUTFILE={output_pattern}", 

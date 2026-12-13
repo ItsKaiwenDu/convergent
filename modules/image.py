@@ -1,4 +1,6 @@
 import os
+import re
+import struct
 import subprocess
 import sys
 import shutil
@@ -15,8 +17,97 @@ def convert_heic(source, target_ext, strip_metadata=False):
     """Converts HEIC/HEIF image files by delegating to convert_image."""
     return convert_image(source, target_ext, strip_metadata=strip_metadata)
 
+def _read_jpeg_exif_orientation(source: Path):
+    """Read EXIF Orientation tag (1-8) directly from JPEG APP1 header."""
+    if source.suffix.lower() not in (".jpg", ".jpeg"):
+        return None
+    try:
+        with open(source, "rb") as f:
+            if f.read(2) != b"\xff\xd8":
+                return None
+            while True:
+                marker = f.read(2)
+                if len(marker) < 2 or marker[0] != 0xFF:
+                    return None
+                if marker[1] == 0xDA or marker[1] == 0xD9:  # SOS / EOI
+                    return None
+                if marker[1] == 0x00 or 0xD0 <= marker[1] <= 0xD7:
+                    continue
+                seg_len_bytes = f.read(2)
+                if len(seg_len_bytes) < 2:
+                    return None
+                seg_len = struct.unpack(">H", seg_len_bytes)[0]
+                if seg_len < 2:
+                    return None
+                payload = f.read(seg_len - 2)
+                if marker[1] == 0xE1 and payload.startswith(b"Exif\x00\x00"):
+                    tiff = payload[6:]
+                    if len(tiff) < 8:
+                        return None
+                    endian = "<" if tiff[:2] == b"II" else (">" if tiff[:2] == b"MM" else None)
+                    if not endian:
+                        return None
+                    ifd0_offset = struct.unpack(endian + "I", tiff[4:8])[0]
+                    if ifd0_offset + 2 > len(tiff):
+                        return None
+                    num_entries = struct.unpack(endian + "H", tiff[ifd0_offset : ifd0_offset + 2])[0]
+                    for i in range(num_entries):
+                        pos = ifd0_offset + 2 + i * 12
+                        if pos + 12 > len(tiff):
+                            break
+                        tag, _typ, _cnt, val_off = struct.unpack(endian + "HHII", tiff[pos : pos + 12])
+                        if tag == 0x0112:
+                            orient = struct.unpack(endian + "H", tiff[pos + 8 : pos + 10])[0]
+                            return orient if 1 <= orient <= 8 else None
+                    return None
+    except Exception:
+        return None
+    return None
+
+
+def _extract_svg_fallback_size(source: Path) -> str:
+    """Infer WxH fallback canvas size from <svg> width/height/viewBox attributes."""
+    try:
+        head = source.read_text(encoding="utf-8", errors="ignore")[:8192]
+        m_svg = re.search(r"<svg\b([^>]*)>", head, re.IGNORECASE | re.DOTALL)
+        if not m_svg:
+            return "1024x1024"
+        attrs = m_svg.group(1)
+        m_vb = re.search(r'viewBox\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        if m_vb:
+            parts = [p for p in re.split(r"[\s,]+", m_vb.group(1).strip()) if p]
+            if len(parts) == 4:
+                vb_w = max(1, int(round(float(parts[2]))))
+                vb_h = max(1, int(round(float(parts[3]))))
+                return f"{vb_w}x{vb_h}"
+        m_w = re.search(r'\bwidth\s*=\s*["\']?\s*([0-9]+(?:\.[0-9]+)?)', attrs, re.IGNORECASE)
+        m_h = re.search(r'\bheight\s*=\s*["\']?\s*([0-9]+(?:\.[0-9]+)?)', attrs, re.IGNORECASE)
+        w_val = max(1, int(round(float(m_w.group(1))))) if m_w else None
+        h_val = max(1, int(round(float(m_h.group(1))))) if m_h else None
+        if w_val and h_val:
+            return f"{w_val}x{h_val}"
+        dim = w_val or h_val
+        if dim:
+            return f"{dim}x{dim}"
+    except Exception:
+        pass
+    return "1024x1024"
+
+
 def _get_sips_orientation_flags(source: Path):
     """Return sips transform flags to normalize EXIF orientation (values 2-8)."""
+    orient_map = {
+        2: ["-f", "horizontal"],
+        3: ["-r", "180"],
+        4: ["-f", "vertical"],
+        5: ["-r", "90", "-f", "vertical"],
+        6: ["-r", "90"],
+        7: ["-r", "270", "-f", "vertical"],
+        8: ["-r", "270"],
+    }
+    jpeg_orient = _read_jpeg_exif_orientation(source)
+    if jpeg_orient is not None:
+        return orient_map.get(jpeg_orient, [])
     try:
         proc = subprocess.run(
             ["sips", "-g", "orientation", str(source)],
@@ -27,15 +118,6 @@ def _get_sips_orientation_flags(source: Path):
             if "orientation:" in line.lower():
                 val_str = line.split(":", 1)[1].strip().split()[0]
                 orient = int(val_str)
-                orient_map = {
-                    2: ["-f", "horizontal"],
-                    3: ["-r", "180"],
-                    4: ["-f", "vertical"],
-                    5: ["-r", "90", "-f", "vertical"],
-                    6: ["-r", "90"],
-                    7: ["-r", "270", "-f", "vertical"],
-                    8: ["-r", "270"],
-                }
                 return orient_map.get(orient, [])
     except Exception:
         pass
@@ -62,18 +144,20 @@ def convert_image(source, target_ext, strip_metadata=False):
         if source.suffix.lower() == ".svg":
             if target_upper in ("JPG", "BMP"):
                 # For JPG/BMP, since they do not support transparency, flatten on a clean white background
-                cmd = [cmd_name, "-density", "300", "-background", "white", str(source), "-alpha", "remove", "-alpha", "off"]
-                if strip_metadata:
-                    cmd.append("-strip")
-                cmd.append(str(output))
-                res, err = run_command(cmd)
+                base_flags = [cmd_name, "-density", "300", "-background", "white"]
+                post_flags = ["-alpha", "remove", "-alpha", "off"]
             else:
                 # For formats supporting transparency (PNG, WEBP, PDF), maintain transparent background
-                cmd = [cmd_name, "-density", "300", "-background", "none", str(source)]
-                if strip_metadata:
-                    cmd.append("-strip")
-                cmd.append(str(output))
-                res, err = run_command(cmd)
+                base_flags = [cmd_name, "-density", "300", "-background", "none"]
+                post_flags = []
+            if strip_metadata:
+                post_flags.append("-strip")
+            cmd = base_flags + [str(source)] + post_flags + [str(output)]
+            res, err = run_command(cmd)
+            if not res and err and "must specify image size" in err.lower():
+                fallback_size = _extract_svg_fallback_size(source)
+                retry_cmd = base_flags + ["-size", fallback_size, str(source)] + post_flags + [str(output)]
+                res, err = run_command(retry_cmd)
             if not res and err and "unable to read font" in err.lower():
                 err = (
                     f"{err.rstrip()} "
@@ -91,7 +175,7 @@ def convert_image(source, target_ext, strip_metadata=False):
                 "PDF": "pdf"
             }
             is_raw = source.suffix.lower() in (".arw", ".dng")
-            if is_raw and (target_upper == "WEBP" or (strip_metadata and has_magick)):
+            if is_raw and (target_upper not in sips_targets or (strip_metadata and has_magick)):
                 # Convert raw to temp PNG first using sips, then use magick to convert PNG to target
                 temp_png = source.with_suffix(".temp.png")
                 try:
@@ -109,17 +193,22 @@ def convert_image(source, target_ext, strip_metadata=False):
                         temp_png.unlink()
             elif target_upper in sips_targets and not strip_metadata:
                 orient_flags = _get_sips_orientation_flags(source)
-                sips_cmd = ["sips", "-s", "format", sips_targets[target_upper]]
-                if orient_flags:
-                    sips_cmd += orient_flags + ["-s", "orientation", "1"]
-                sips_cmd += [str(source), "--out", str(output)]
-                res, err = run_command(sips_cmd)
-                if res and (not output.exists() or output.stat().st_size == 0):
-                    res, err = False, err or f"sips produced no valid output for {source.name}."
-                elif not res and has_magick:
-                    # Fallback to ImageMagick if sips fails
+                if orient_flags and has_magick:
+                    # Bake EXIF rotation into pixels cleanly without stripping metadata
                     cmd = [cmd_name, str(source), "-auto-orient", str(output)]
                     res, err = run_command(cmd)
+                else:
+                    sips_cmd = ["sips", "-s", "format", sips_targets[target_upper]]
+                    if orient_flags:
+                        sips_cmd += orient_flags + ["-s", "orientation", "1"]
+                    sips_cmd += [str(source), "--out", str(output)]
+                    res, err = run_command(sips_cmd)
+                    if res and (not output.exists() or output.stat().st_size == 0):
+                        res, err = False, err or f"sips produced no valid output for {source.name}."
+                    elif not res and has_magick:
+                        # Fallback to ImageMagick if sips fails
+                        cmd = [cmd_name, str(source), "-auto-orient", str(output)]
+                        res, err = run_command(cmd)
             else:
                 cmd = [cmd_name, str(source), "-auto-orient"]
                 if strip_metadata:
