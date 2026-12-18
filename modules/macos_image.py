@@ -1,4 +1,4 @@
-"""macOS-native CoreImage / ImageIO image converter using stdlib ctypes.
+"""macOS-native CoreImage / ImageIO image converter and resizer using stdlib ctypes.
 
 Preserves wide-gamut ICC color profiles (e.g. Display P3) and ISO 21496-1 HDR
 gain maps for HEIC, Apple ProRAW DNG, and other ImageIO-supported formats
@@ -35,6 +35,37 @@ class _CGSize(ctypes.Structure):
 
 class _CGRect(ctypes.Structure):
     _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
+
+
+class _CGAffineTransform(ctypes.Structure):
+    _fields_ = [
+        ("a", _c_double),
+        ("b", _c_double),
+        ("c", _c_double),
+        ("d", _c_double),
+        ("tx", _c_double),
+        ("ty", _c_double),
+    ]
+
+
+class _RetainedCF:
+    """Releases a retained CoreFoundation/ObjC pointer when its owning thread exits."""
+
+    __slots__ = ("ptr", "_release")
+
+    def __init__(self, ptr: int, release_fn) -> None:
+        self.ptr = ptr
+        self._release = release_fn
+
+    def __del__(self) -> None:
+        ptr = self.ptr
+        if ptr:
+            self.ptr = 0
+            if self._release is not None:
+                try:
+                    self._release(ptr)
+                except Exception:
+                    pass
 
 
 class _MacOSBridge:
@@ -85,6 +116,7 @@ class _MacOSBridge:
             _c_void_p, _c_double, _c_double, _c_double, _c_double
         )
         self.msg_crop = self._fn(_c_void_p, _CGRect)
+        self.msg_transform = self._fn(_c_void_p, _CGAffineTransform)
         self.msg_write_jpg = self._fn(
             _c_bool,
             _c_void_p,
@@ -104,6 +136,8 @@ class _MacOSBridge:
         )
 
         # CoreFoundation / CoreGraphics / ImageIO C APIs
+        self.cf.CFRetain.restype = _c_void_p
+        self.cf.CFRetain.argtypes = [_c_void_p]
         self.cf.CFRelease.restype = None
         self.cf.CFRelease.argtypes = [_c_void_p]
         self.cf.CFDictionaryGetValue.restype = _c_void_p
@@ -141,6 +175,8 @@ class _MacOSBridge:
         self.cls_cicolor = self.objc.objc_getClass(b"CIColor")
 
         # Selectors
+        self.sel_alloc = self.objc.sel_registerName(b"alloc")
+        self.sel_init = self.objc.sel_registerName(b"init")
         self.sel_str_utf8 = self.objc.sel_registerName(b"stringWithUTF8String:")
         self.sel_utf8_str = self.objc.sel_registerName(b"UTF8String")
         self.sel_file_url = self.objc.sel_registerName(b"fileURLWithPath:")
@@ -161,12 +197,19 @@ class _MacOSBridge:
             b"imageByCompositingOverImage:"
         )
         self.sel_crop = self.objc.sel_registerName(b"imageByCroppingToRect:")
+        self.sel_apply_transform = self.objc.sel_registerName(
+            b"imageByApplyingTransform:"
+        )
+        self.sel_apply_filter_params = self.objc.sel_registerName(
+            b"imageByApplyingFilter:withInputParameters:"
+        )
         self.sel_set_props = self.objc.sel_registerName(b"imageBySettingProperties:")
         self.sel_props = self.objc.sel_registerName(b"properties")
         self.sel_colorspace = self.objc.sel_registerName(b"colorSpace")
         self.sel_headroom = self.objc.sel_registerName(b"contentHeadroom")
         self.sel_responds = self.objc.sel_registerName(b"respondsToSelector:")
         self.sel_context = self.objc.sel_registerName(b"context")
+        self.sel_context_opts = self.objc.sel_registerName(b"contextWithOptions:")
         self.sel_loc_desc = self.objc.sel_registerName(b"localizedDescription")
         self.sel_write_jpg = self.objc.sel_registerName(
             b"writeJPEGRepresentationOfImage:toURL:colorSpace:options:error:"
@@ -185,6 +228,7 @@ class _MacOSBridge:
         self.k_apply_orient = self._sym(self.ci, "kCIImageApplyOrientationProperty")
         self.k_expand_hdr = self._sym(self.ci, "kCIImageExpandToHDR")
         self.k_hdr_image = self._sym(self.ci, "kCIImageRepresentationHDRImage")
+        self.k_sw_renderer = self._sym(self.ci, "kCIContextUseSoftwareRenderer")
         self.k_quality = self._sym(
             self.imageio, "kCGImageDestinationLossyCompressionQuality"
         )
@@ -195,6 +239,9 @@ class _MacOSBridge:
         self.k_cs_srgb = self._sym(self.cg, "kCGColorSpaceSRGB")
         self.k_cs_p3 = self._sym(self.cg, "kCGColorSpaceDisplayP3")
         self.k_format_rgba8 = _c_int.in_dll(self.ci, "kCIFormatRGBA8").value
+
+        # Per-thread cached Metal CIContext (avoids GPU context recreation per image)
+        self._thread_local = threading.local()
 
         if not (
             self.cls_ciimage
@@ -215,6 +262,27 @@ class _MacOSBridge:
             return _c_void_p.in_dll(lib, name).value
         except ValueError:
             return None
+
+    def get_context(self) -> Optional[int]:
+        """Return a thread-local retained CIContext (created once per thread)."""
+        holder = getattr(self._thread_local, "ci_context", None)
+        if holder is not None and holder.ptr:
+            return holder.ptr
+        allocated = self.msg0(self.cls_cicontext, self.sel_alloc)
+        ctx = self.msg0(allocated, self.sel_init) if allocated else None
+        if not ctx:
+            ctx = self.msg0(self.cls_cicontext, self.sel_context)
+            if ctx:
+                self.cf.CFRetain(ctx)
+        if not ctx and self.k_sw_renderer:
+            sw_opts = self.nsdict({self.k_sw_renderer: self.nsbool(True)})
+            ctx = self.msg1(self.cls_cicontext, self.sel_context_opts, sw_opts)
+            if ctx:
+                self.cf.CFRetain(ctx)
+        if ctx:
+            release_fn = getattr(getattr(self, "cf", None), "CFRelease", None)
+            self._thread_local.ci_context = _RetainedCF(ctx, release_fn)
+        return ctx
 
     def nsstr(self, value: str) -> int:
         return self.msg1(
@@ -294,6 +362,49 @@ class _MacOSBridge:
         finally:
             self.cf.CFRelease(img_src)
 
+    def crop_and_scale_ciimage(
+        self,
+        ci_img: int,
+        orig_w: int,
+        orig_h: int,
+        crop_w: int,
+        crop_h: int,
+        final_w: int,
+        final_h: int,
+    ) -> int:
+        """Apply centered crop and CILanczosScaleTransform to a CIImage."""
+        img = ci_img
+        if crop_w < orig_w or crop_h < orig_h:
+            dx = (orig_w - crop_w) / 2.0
+            dy = (orig_h - crop_h) / 2.0
+            crop_rect = _CGRect(_CGPoint(dx, dy), _CGSize(float(crop_w), float(crop_h)))
+            img = self.msg_crop(img, self.sel_crop, crop_rect)
+            if dx != 0.0 or dy != 0.0:
+                tx = _CGAffineTransform(1.0, 0.0, 0.0, 1.0, -dx, -dy)
+                img = self.msg_transform(img, self.sel_apply_transform, tx)
+
+        if final_w != crop_w or final_h != crop_h:
+            scale_y = float(final_h) / float(crop_h)
+            scale_x = float(final_w) / float(crop_w)
+            aspect_ratio = scale_x / scale_y if scale_y != 0.0 else 1.0
+            params = self.nsdict(
+                {
+                    self.nsstr("inputScale"): self.nsdouble(scale_y),
+                    self.nsstr("inputAspectRatio"): self.nsdouble(aspect_ratio),
+                }
+            )
+            img = self.msg2(
+                img,
+                self.sel_apply_filter_params,
+                self.nsstr("CILanczosScaleTransform"),
+                params,
+            )
+            # Clamp to exact target pixel dimensions to eliminate fractional rounding drift
+            final_rect = _CGRect(_CGPoint(0.0, 0.0), _CGSize(float(final_w), float(final_h)))
+            img = self.msg_crop(img, self.sel_crop, final_rect)
+
+        return img
+
 
 _BRIDGE_LOCK = threading.Lock()
 _BRIDGE: Optional[_MacOSBridge] = None
@@ -326,70 +437,45 @@ def is_available() -> bool:
     return _get_bridge() is not None
 
 
-def convert_with_coreimage(
-    source: Path,
-    output: Path,
-    target_upper: str,
-    strip_metadata: bool = False,
-    jpeg_quality: float = 0.90,
-) -> Tuple[bool, str]:
-    """Convert an image via macOS CoreImage preserving color profile & HDR gain map.
-
-    Returns (True, "") on success, or (False, reason) so callers can fall back.
-    """
-    if target_upper not in SUPPORTED_TARGETS:
-        return False, f"Target {target_upper} not handled by CoreImage"
-
+def get_image_dimensions(source: Path) -> Tuple[Optional[int], Optional[int]]:
+    """Return orientation-adjusted (width, height) via ImageIO header read (zero subprocesses)."""
     bridge = _get_bridge()
     if bridge is None:
-        return False, "macOS CoreImage bridge unavailable"
-
+        return None, None
     pool = bridge.objc.objc_autoreleasePoolPush()
+    try:
+        src_url = bridge.nsurl(Path(source))
+        count, width, height, _ = bridge.inspect_source(src_url)
+        if count > 0 and width > 0 and height > 0:
+            return int(width), int(height)
+        return None, None
+    except Exception:
+        return None, None
+    finally:
+        bridge.objc.objc_autoreleasePoolPop(pool)
+
+
+def _write_ciimage(
+    bridge: _MacOSBridge,
+    sdr_img: int,
+    hdr_img: Optional[int],
+    has_hdr: bool,
+    output: Path,
+    target_upper: str,
+    width: int,
+    height: int,
+    has_alpha: bool,
+    strip_metadata: bool,
+    jpeg_quality: float,
+    orig_props: Optional[int],
+    preferred_cs: Optional[int] = None,
+) -> Tuple[bool, str]:
     owned_cs = None
     try:
-        src_url = bridge.nsurl(source)
         dst_url = bridge.nsurl(output)
 
-        count, width, height, has_alpha = bridge.inspect_source(src_url)
-        if count <= 0:
-            return False, "ImageIO could not decode source image"
-        # Do not flatten animated GIFs through single-frame CoreImage
-        if source.suffix.lower() == ".gif" and count > 1:
-            return False, "Animated GIF skipped by CoreImage"
-
-        sdr_opts = bridge.nsdict({bridge.k_apply_orient: bridge.nsbool(True)})
-        sdr_img = bridge.msg2(
-            bridge.cls_ciimage, bridge.sel_img_url_opts, src_url, sdr_opts
-        )
-        if not sdr_img:
-            return False, "CIImage failed to load source image"
-
-        hdr_img = None
-        has_hdr = False
-        if (
-            target_upper in HDR_GAINMAP_TARGETS
-            and bridge.k_expand_hdr
-            and bridge.k_hdr_image
-        ):
-            hdr_opts = bridge.nsdict(
-                {
-                    bridge.k_apply_orient: bridge.nsbool(True),
-                    bridge.k_expand_hdr: bridge.nsbool(True),
-                }
-            )
-            cand_hdr = bridge.msg2(
-                bridge.cls_ciimage, bridge.sel_img_url_opts, src_url, hdr_opts
-            )
-            if cand_hdr and bridge._fn(_c_bool, _c_void_p)(
-                cand_hdr, bridge.sel_responds, bridge.sel_headroom
-            ):
-                headroom = float(bridge.msg_float(cand_hdr, bridge.sel_headroom))
-                if headroom > 1.01:
-                    hdr_img = cand_hdr
-                    has_hdr = True
-
         # Preserve source ICC color space (Display P3, sRGB, Adobe RGB, Grayscale)
-        cs = bridge.msg0(sdr_img, bridge.sel_colorspace)
+        cs = bridge.msg0(sdr_img, bridge.sel_colorspace) or preferred_cs
         if not cs:
             fallback_name = (
                 bridge.k_cs_p3 if (has_hdr and bridge.k_cs_p3) else bridge.k_cs_srgb
@@ -410,7 +496,6 @@ def convert_with_coreimage(
 
         # Flatten alpha over white when converting transparent images to JPEG
         if target_upper == "JPG" and has_alpha and width > 0 and height > 0:
-            orig_props = None if strip_metadata else bridge.msg0(sdr_img, bridge.sel_props)
             white_color = bridge.msg_4double(
                 bridge.cls_cicolor, bridge.sel_color_rgba, 1.0, 1.0, 1.0, 1.0
             )
@@ -420,14 +505,14 @@ def convert_with_coreimage(
             composited = bridge.msg1(sdr_img, bridge.sel_composite_over, white_bg)
             rect = _CGRect(_CGPoint(0.0, 0.0), _CGSize(float(width), float(height)))
             sdr_img = bridge.msg_crop(composited, bridge.sel_crop, rect)
-            if orig_props:
-                sdr_img = bridge.msg1(sdr_img, bridge.sel_set_props, orig_props)
 
         if strip_metadata:
             empty_props = bridge.nsdict({})
             sdr_img = bridge.msg1(sdr_img, bridge.sel_set_props, empty_props)
             if hdr_img:
                 hdr_img = bridge.msg1(hdr_img, bridge.sel_set_props, empty_props)
+        elif orig_props:
+            sdr_img = bridge.msg1(sdr_img, bridge.sel_set_props, orig_props)
 
         write_opts_map = {}
         if target_upper in ("JPG", "HEIC", "HEIF") and bridge.k_quality:
@@ -436,7 +521,9 @@ def convert_with_coreimage(
             write_opts_map[bridge.k_hdr_image] = hdr_img
         write_opts = bridge.nsdict(write_opts_map)
 
-        ctx = bridge.msg0(bridge.cls_cicontext, bridge.sel_context)
+        ctx = bridge.get_context()
+        if not ctx:
+            return False, "CoreImage CIContext unavailable"
         err_ptr = _c_void_p(0)
 
         if target_upper == "JPG":
@@ -488,11 +575,195 @@ def convert_with_coreimage(
         if not ok:
             return False, bridge.nserror_text(err_ptr) or f"CoreImage write failed for {target_upper}"
         if not output.exists() or output.stat().st_size == 0:
-            return False, f"CoreImage produced empty output for {source.name}"
+            return False, f"CoreImage produced empty output for {output.name}"
         return True, ""
-    except Exception as exc:
-        return False, str(exc)
     finally:
         if owned_cs:
             bridge.cg.CGColorSpaceRelease(owned_cs)
+
+
+def convert_with_coreimage(
+    source: Path,
+    output: Path,
+    target_upper: str,
+    strip_metadata: bool = False,
+    jpeg_quality: float = 0.90,
+) -> Tuple[bool, str]:
+    """Convert an image via macOS CoreImage preserving color profile & HDR gain map.
+
+    Returns (True, "") on success, or (False, reason) so callers can fall back.
+    """
+    if target_upper not in SUPPORTED_TARGETS:
+        return False, f"Target {target_upper} not handled by CoreImage"
+
+    bridge = _get_bridge()
+    if bridge is None:
+        return False, "macOS CoreImage bridge unavailable"
+
+    pool = bridge.objc.objc_autoreleasePoolPush()
+    try:
+        src_url = bridge.nsurl(source)
+
+        count, width, height, has_alpha = bridge.inspect_source(src_url)
+        if count <= 0:
+            return False, "ImageIO could not decode source image"
+        # Do not flatten animated GIFs through single-frame CoreImage
+        if source.suffix.lower() == ".gif" and count > 1:
+            return False, "Animated GIF skipped by CoreImage"
+
+        sdr_opts = bridge.nsdict({bridge.k_apply_orient: bridge.nsbool(True)})
+        sdr_img = bridge.msg2(
+            bridge.cls_ciimage, bridge.sel_img_url_opts, src_url, sdr_opts
+        )
+        if not sdr_img:
+            return False, "CIImage failed to load source image"
+
+        orig_props = None if strip_metadata else bridge.msg0(sdr_img, bridge.sel_props)
+
+        hdr_img = None
+        has_hdr = False
+        if (
+            target_upper in HDR_GAINMAP_TARGETS
+            and bridge.k_expand_hdr
+            and bridge.k_hdr_image
+        ):
+            hdr_opts = bridge.nsdict(
+                {
+                    bridge.k_apply_orient: bridge.nsbool(True),
+                    bridge.k_expand_hdr: bridge.nsbool(True),
+                }
+            )
+            cand_hdr = bridge.msg2(
+                bridge.cls_ciimage, bridge.sel_img_url_opts, src_url, hdr_opts
+            )
+            if cand_hdr and bridge._fn(_c_bool, _c_void_p)(
+                cand_hdr, bridge.sel_responds, bridge.sel_headroom
+            ):
+                headroom = float(bridge.msg_float(cand_hdr, bridge.sel_headroom))
+                if headroom > 1.01:
+                    hdr_img = cand_hdr
+                    has_hdr = True
+
+        return _write_ciimage(
+            bridge,
+            sdr_img,
+            hdr_img,
+            has_hdr,
+            output,
+            target_upper,
+            width,
+            height,
+            has_alpha,
+            strip_metadata,
+            jpeg_quality,
+            orig_props,
+        )
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        bridge.objc.objc_autoreleasePoolPop(pool)
+
+
+def resize_with_coreimage(
+    source: Path,
+    output: Path,
+    target_upper: str,
+    crop_w: int,
+    crop_h: int,
+    final_w: int,
+    final_h: int,
+    strip_metadata: bool = False,
+    jpeg_quality: float = 0.90,
+) -> Tuple[bool, str]:
+    """Crop and resize an image via macOS CoreImage (GPU/Metal accelerated).
+
+    Preserves ICC color profiles and HDR gain maps, skips animated GIFs, and
+    returns (False, reason) so callers can fall back to Pillow/ImageMagick.
+    """
+    if target_upper not in SUPPORTED_TARGETS:
+        return False, f"Target {target_upper} not handled by CoreImage"
+
+    bridge = _get_bridge()
+    if bridge is None:
+        return False, "macOS CoreImage bridge unavailable"
+
+    pool = bridge.objc.objc_autoreleasePoolPush()
+    try:
+        src_url = bridge.nsurl(Path(source))
+        count, width, height, has_alpha = bridge.inspect_source(src_url)
+        if count <= 0 or width <= 0 or height <= 0:
+            return False, "ImageIO could not decode source image"
+        if Path(source).suffix.lower() == ".gif" and count > 1:
+            return False, "Animated GIF skipped by CoreImage"
+
+        crop_w_i = max(1, min(int(crop_w), width))
+        crop_h_i = max(1, min(int(crop_h), height))
+        final_w_i = max(1, int(final_w))
+        final_h_i = max(1, int(final_h))
+
+        sdr_opts = bridge.nsdict({bridge.k_apply_orient: bridge.nsbool(True)})
+        sdr_img = bridge.msg2(
+            bridge.cls_ciimage, bridge.sel_img_url_opts, src_url, sdr_opts
+        )
+        if not sdr_img:
+            return False, "CIImage failed to load source image"
+
+        orig_props = None if strip_metadata else bridge.msg0(sdr_img, bridge.sel_props)
+
+        hdr_img = None
+        has_hdr = False
+        if (
+            target_upper in HDR_GAINMAP_TARGETS
+            and bridge.k_expand_hdr
+            and bridge.k_hdr_image
+        ):
+            hdr_opts = bridge.nsdict(
+                {
+                    bridge.k_apply_orient: bridge.nsbool(True),
+                    bridge.k_expand_hdr: bridge.nsbool(True),
+                }
+            )
+            cand_hdr = bridge.msg2(
+                bridge.cls_ciimage, bridge.sel_img_url_opts, src_url, hdr_opts
+            )
+            if cand_hdr and bridge._fn(_c_bool, _c_void_p)(
+                cand_hdr, bridge.sel_responds, bridge.sel_headroom
+            ):
+                headroom = float(bridge.msg_float(cand_hdr, bridge.sel_headroom))
+                if headroom > 1.01:
+                    hdr_img = cand_hdr
+                    has_hdr = True
+
+        # Preserve colorSpace reference before filter ops (filters may strip colorSpace tag)
+        orig_cs = bridge.msg0(sdr_img, bridge.sel_colorspace)
+
+        sdr_img = bridge.crop_and_scale_ciimage(
+            sdr_img, width, height, crop_w_i, crop_h_i, final_w_i, final_h_i
+        )
+        if not sdr_img:
+            return False, "CoreImage crop/scale failed"
+
+        if has_hdr and hdr_img:
+            hdr_img = bridge.crop_and_scale_ciimage(
+                hdr_img, width, height, crop_w_i, crop_h_i, final_w_i, final_h_i
+            )
+
+        return _write_ciimage(
+            bridge,
+            sdr_img,
+            hdr_img,
+            has_hdr,
+            Path(output),
+            target_upper,
+            final_w_i,
+            final_h_i,
+            has_alpha,
+            strip_metadata,
+            jpeg_quality,
+            orig_props,
+            preferred_cs=orig_cs,
+        )
+    except Exception as exc:
+        return False, str(exc)
+    finally:
         bridge.objc.objc_autoreleasePoolPop(pool)

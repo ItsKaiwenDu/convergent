@@ -12,6 +12,7 @@ from customs.file_process import get_convergent_tmp_dir, is_ignored_system_file
 from customs.console import console, get_input, get_char, prompt_paths, clean_paths, prompt_destination, flush_stdin
 from customs.run_command import run_command, send_to_trash, which_cached
 from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
+from modules.pdf_engine import get_pdf_page_count_fast, merge_pdfs_fast
 
 def required_dependencies(kind):
     if kind in ("docx", "pptx"):
@@ -79,23 +80,7 @@ def _map_ordered(fn, items, max_workers=8):
 
 
 def get_pdf_page_count(path):
-    try:
-        if which_cached("mdls", shutil.which):
-            try:
-                result = subprocess.run(["mdls", "-name", "kMDItemNumberOfPages", "-raw", str(path)], capture_output=True, text=True)
-                if result.returncode == 0 and result.stdout.strip() and result.stdout.strip() != "(null)":
-                    return int(result.stdout.strip())
-            except FileNotFoundError:
-                pass
-        if which_cached("gs", shutil.which):
-            resolved_p = Path(path).resolve()
-            cmd = ["gs", "-q", "-dNODISPLAY", "-dSAFER", f"--permit-file-read={resolved_p}", "-c", f"({resolved_p}) (r) file runpdfbegin pdfpagecount = quit"]
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode == 0:
-                return int(result.stdout.strip())
-    except Exception:
-        pass
-    return 0
+    return get_pdf_page_count_fast(path)
 
 
 def _probe_video_info(path):
@@ -428,8 +413,10 @@ def combine_pdfs(paths, output_path=None, interactive=True):
         return None
 
     tmp_dest = dest_path.parent / f".tmp_{uuid.uuid4().hex[:8]}_{dest_path.name}"
-    cmd = ["gs", "-dNOPAUSE", "-sDEVICE=pdfwrite", f"-sOUTPUTFILE={tmp_dest}", "-dBATCH"] + [str(f) for f in pdf_files]
-    success, error = run_command(cmd)
+    success, error = merge_pdfs_fast(pdf_files, tmp_dest)
+    if not (success and tmp_dest.exists()):
+        cmd = ["gs", "-dNOPAUSE", "-sDEVICE=pdfwrite", f"-sOUTPUTFILE={tmp_dest}", "-dBATCH"] + [str(f) for f in pdf_files]
+        success, error = run_command(cmd)
     if success and tmp_dest.exists():
         try:
             shutil.move(str(tmp_dest), str(dest_path))
@@ -1085,8 +1072,10 @@ def combine_office(paths, file_type, output_path=None, interactive=True):
         tmp_dest = dest_path.parent / f".tmp_{uuid.uuid4().hex[:8]}_{dest_path.name}"
         
         pdf_files = [item["temp_pdf"] for item in pdf_details]
-        cmd = ["gs", "-dNOPAUSE", "-sDEVICE=pdfwrite", f"-sOUTPUTFILE={tmp_dest}", "-dBATCH"] + [str(f) for f in pdf_files]
-        success, error = run_command(cmd)
+        success, error = merge_pdfs_fast(pdf_files, tmp_dest)
+        if not (success and tmp_dest.exists()):
+            cmd = ["gs", "-dNOPAUSE", "-sDEVICE=pdfwrite", f"-sOUTPUTFILE={tmp_dest}", "-dBATCH"] + [str(f) for f in pdf_files]
+            success, error = run_command(cmd)
         if success and tmp_dest.exists():
             try:
                 shutil.move(str(tmp_dest), str(dest_path))

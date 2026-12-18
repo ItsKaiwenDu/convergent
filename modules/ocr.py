@@ -21,6 +21,7 @@ from customs.run_command import (
     run_command_output,
     which_cached,
 )
+from modules import pdf_engine
 
 # Defer heavy PyObjC imports until _ocr_macos_native is actually invoked;
 # check availability cheaply via find_spec so HAS_MACOS_VISION stays a plain bool
@@ -281,6 +282,179 @@ def _convert_pdf_to_temp_images(source: Path):
     )
 
 
+class _EncryptedPDFError(RuntimeError):
+    """Raised when a PDF is password-protected and cannot be read."""
+
+
+def _is_meaningful_digital_text(text: str) -> bool:
+    """Return True if extracted page text looks like real embedded digital text."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    if len(stripped) >= 10:
+        return True
+    return len(re.findall(r"[^\W_]", stripped)) >= 3
+
+
+def _extract_pdf_text_per_page(source: Path):
+    """Extract embedded text per page from a PDF without rendering images.
+
+    Priority: fitz (PyMuPDF) -> pypdf -> pdftotext CLI.
+    Returns:
+      - list[str] of per-page extracted texts if the PDF was parsed successfully
+      - None if no extractor could parse the file (caller should fall back to render+OCR)
+    Raises:
+      - _EncryptedPDFError if the PDF is password-protected.
+    """
+    src_str = str(source)
+
+    # 1. PyMuPDF (fitz)
+    fitz = pdf_engine._get_fitz()
+    if fitz is not None:
+        try:
+            with fitz.open(src_str) as doc:
+                if getattr(doc, "needs_pass", False):
+                    raise _EncryptedPDFError(f"Cannot OCR encrypted or password-protected PDF: {source.name}")
+                if len(doc) > 0:
+                    return [page.get_text("text") or "" for page in doc]
+        except _EncryptedPDFError:
+            raise
+        except Exception:
+            pass
+
+    # 2. pypdf (already installed, pure Python)
+    pypdf = pdf_engine._get_pypdf()
+    if pypdf is not None:
+        try:
+            reader = pypdf.PdfReader(src_str)
+            if reader.is_encrypted:
+                decrypted = 0
+                try:
+                    decrypted = reader.decrypt("")
+                except Exception:
+                    decrypted = 0
+                if not decrypted:
+                    raise _EncryptedPDFError(f"Cannot OCR encrypted or password-protected PDF: {source.name}")
+            if len(reader.pages) > 0:
+                return [(page.extract_text() or "") for page in reader.pages]
+        except _EncryptedPDFError:
+            raise
+        except Exception:
+            pass
+
+    # 3. pdftotext CLI (Poppler)
+    if which_cached("pdftotext", shutil.which):
+        try:
+            code, stdout, stderr = run_command_output(["pdftotext", src_str, "-"])
+            if code != 0:
+                if _looks_like_encrypted_pdf_error(stderr or stdout):
+                    raise _EncryptedPDFError(f"Cannot OCR encrypted or password-protected PDF: {source.name}")
+            else:
+                parts = stdout.split("\f")
+                if parts and parts[-1] == "":
+                    parts.pop()
+                if parts:
+                    return parts
+        except _EncryptedPDFError:
+            raise
+        except Exception:
+            pass
+
+    return None
+
+
+def _render_pdf_pages_subset_to_temp_images(source: Path, page_numbers: list):
+    """Render only specific 1-indexed PDF pages to temporary PNGs for hybrid OCR.
+
+    Returns (temp_dir, {page_num: png_path}) on success, or (None, None) on failure.
+    """
+    if not page_numbers:
+        return None, {}
+    temp_dir = Path(tempfile.mkdtemp(prefix="convergent_pdf_ocr_"))
+    resolved_src = Path(source).resolve()
+    resolved_temp = temp_dir.resolve()
+
+    try:
+        # 1. PyMuPDF (fitz)
+        fitz = pdf_engine._get_fitz()
+        if fitz is not None:
+            try:
+                page_map = {}
+                zoom = 300.0 / 72.0
+                mat = fitz.Matrix(zoom, zoom)
+                with fitz.open(str(resolved_src)) as doc:
+                    for pno in page_numbers:
+                        if is_current_request_cancelled():
+                            raise RuntimeError("Operation cancelled.")
+                        pix = doc.load_page(pno - 1).get_pixmap(matrix=mat, alpha=False)
+                        out_p = resolved_temp / f"page_{pno:04d}.png"
+                        pix.save(str(out_p))
+                        page_map[pno] = out_p
+                if len(page_map) == len(page_numbers):
+                    return temp_dir, page_map
+            except Exception:
+                _clear_temp_pngs(temp_dir)
+
+        # 2. pdftoppm single-page rendering (parallel across missing pages)
+        if which_cached("pdftoppm", shutil.which):
+            def _ppm_one(pno):
+                if is_current_request_cancelled():
+                    return pno, None
+                sub = resolved_temp / f"p_{pno}"
+                sub.mkdir(parents=True, exist_ok=True)
+                ok, _ = _run_pdf_render_command([
+                    "pdftoppm", "-png", "-r", "300", "-f", str(pno), "-l", str(pno),
+                    str(resolved_src), str(sub / "page"),
+                ])
+                pngs = sorted(sub.glob("*.png"))
+                return pno, (pngs[0] if ok and pngs else None)
+
+            workers = min(len(page_numbers), os.cpu_count() or 4, 4)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(contextvars.copy_context().run, _ppm_one, pno) for pno in page_numbers]
+                page_map = {}
+                for fut in futs:
+                    pno, path = fut.result()
+                    if path is not None:
+                        page_map[pno] = path
+            if len(page_map) == len(page_numbers):
+                return temp_dir, page_map
+            for item in list(temp_dir.iterdir()):
+                shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
+
+        # 3. Ghostscript single-page rendering (parallel across missing pages)
+        if which_cached("gs", shutil.which):
+            def _gs_one(pno):
+                if is_current_request_cancelled():
+                    return pno, None
+                out_p = resolved_temp / f"page_{pno:04d}.png"
+                ok, _ = _run_pdf_render_command([
+                    "gs", "-dNOPAUSE", "-dBATCH", "-dSAFER",
+                    f"--permit-file-read={resolved_src}",
+                    f"--permit-file-write={resolved_temp}/*",
+                    "-sDEVICE=png16m", "-r300",
+                    f"-dFirstPage={pno}", f"-dLastPage={pno}",
+                    f"-sOUTPUTFILE={out_p}", str(resolved_src),
+                ])
+                return pno, (out_p if ok and out_p.exists() and out_p.stat().st_size > 0 else None)
+
+            workers = min(len(page_numbers), os.cpu_count() or 4, 4)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(contextvars.copy_context().run, _gs_one, pno) for pno in page_numbers]
+                page_map = {}
+                for fut in futs:
+                    pno, path = fut.result()
+                    if path is not None:
+                        page_map[pno] = path
+            if len(page_map) == len(page_numbers):
+                return temp_dir, page_map
+    except Exception:
+        pass
+
+    shutil.rmtree(temp_dir, ignore_errors=True)
+    return None, None
+
+
 def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
     """
     Extracts text from PNG/JPG/HEIC/WEBP/PDF/etc. and saves it to a .txt, .md, .docx, or .pdf file.
@@ -292,12 +466,58 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
 
     temp_dir = None
     ocr_sources = []
+    # For text-first / hybrid PDF extraction: prefilled_pages maps 0-based page idx -> digital text
+    prefilled_pages = None
+    ocr_target_indices = None
 
     if source.suffix.lower() == ".pdf":
         try:
-            temp_dir, ocr_sources = _convert_pdf_to_temp_images(source)
-        except RuntimeError as e:
+            extracted_pages = _extract_pdf_text_per_page(source)
+        except _EncryptedPDFError as e:
             return False, str(e)
+
+        if extracted_pages:
+            digital_flags = [_is_meaningful_digital_text(t) for t in extracted_pages]
+            if all(digital_flags):
+                # Pure digital PDF: bypass image rendering and OCR completely
+                prefilled_pages = [t.strip() for t in extracted_pages]
+                ocr_sources = []
+                ocr_target_indices = []
+            elif any(digital_flags):
+                # Hybrid PDF: keep digital pages and OCR only scanned pages
+                prefilled_pages = [
+                    t.strip() if is_dig else "" for t, is_dig in zip(extracted_pages, digital_flags)
+                ]
+                scanned_zero_indices = [i for i, is_dig in enumerate(digital_flags) if not is_dig]
+                scanned_one_based = [i + 1 for i in scanned_zero_indices]
+                sub_dir, page_map = _render_pdf_pages_subset_to_temp_images(source, scanned_one_based)
+                if sub_dir is not None and page_map:
+                    temp_dir = sub_dir
+                    ocr_sources = [page_map[i + 1] for i in scanned_zero_indices]
+                    ocr_target_indices = scanned_zero_indices
+                else:
+                    # Fallback: render full PDF and only OCR the missing scanned indices
+                    try:
+                        temp_dir, all_pngs = _convert_pdf_to_temp_images(source)
+                    except RuntimeError as e:
+                        return False, str(e)
+                    if len(all_pngs) == len(extracted_pages):
+                        ocr_sources = [all_pngs[i] for i in scanned_zero_indices]
+                        ocr_target_indices = scanned_zero_indices
+                    else:
+                        prefilled_pages = None
+                        ocr_sources = all_pngs
+            else:
+                # Pure scanned PDF: fall through to full render + parallel OCR
+                try:
+                    temp_dir, ocr_sources = _convert_pdf_to_temp_images(source)
+                except RuntimeError as e:
+                    return False, str(e)
+        else:
+            try:
+                temp_dir, ocr_sources = _convert_pdf_to_temp_images(source)
+            except RuntimeError as e:
+                return False, str(e)
     else:
         ocr_sources = [source]
 
@@ -368,15 +588,23 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
 
             if is_current_request_cancelled():
                 return False, "Operation cancelled."
-            page_texts = [t for t in ordered_texts if t and t.strip()]
+            ocr_results = [t or "" for t in ordered_texts]
         else:
-            page_texts = []
+            ocr_results = []
             for ocr_src in ocr_sources:
                 if is_current_request_cancelled():
                     return False, "Operation cancelled."
-                text = _ocr_single_source(ocr_src)
-                if text and text.strip():
-                    page_texts.append(text)
+                ocr_results.append(_ocr_single_source(ocr_src) or "")
+
+        if prefilled_pages is not None:
+            merged_pages = list(prefilled_pages)
+            if ocr_target_indices:
+                for page_idx, ocr_txt in zip(ocr_target_indices, ocr_results):
+                    if ocr_txt and ocr_txt.strip():
+                        merged_pages[page_idx] = ocr_txt.strip()
+            page_texts = [t for t in merged_pages if t and t.strip()]
+        else:
+            page_texts = [t for t in ocr_results if t and t.strip()]
 
         combined_text = "\n\n".join(page_texts)
 

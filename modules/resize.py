@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import json
 import math
 import time
@@ -22,6 +23,33 @@ from customs.file_process import prompt_move_files, is_ignored_system_file
 from customs.console import prompt_strip_metadata, prompt_video_fps, prompt_resolution, prompt_destination, flush_stdin, clean_paths
 from customs.check_deps import ensure_dependencies
 from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
+from modules import macos_image, pdf_engine
+
+_UNLOADED = object()
+_PYVIPS_MOD = _UNLOADED
+_PIL_MOD = _UNLOADED
+
+
+def _get_pyvips():
+    global _PYVIPS_MOD
+    if _PYVIPS_MOD is _UNLOADED:
+        try:
+            import pyvips  # type: ignore
+            _PYVIPS_MOD = pyvips
+        except Exception:
+            _PYVIPS_MOD = None
+    return _PYVIPS_MOD
+
+
+def _get_pil():
+    global _PIL_MOD
+    if _PIL_MOD is _UNLOADED:
+        try:
+            from PIL import Image, ImageOps  # type: ignore
+            _PIL_MOD = (Image, ImageOps)
+        except Exception:
+            _PIL_MOD = None
+    return _PIL_MOD
 
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff", ".bmp", ".gif"}
@@ -36,12 +64,62 @@ except ImportError:
 
 def get_image_dimensions(path):
     """
-    Returns orientation-adjusted (width, height) of an image using ImageMagick identify.
+    Returns orientation-adjusted (width, height) of an image.
+    Uses fast in-process header readers (macOS ImageIO -> pyvips -> Pillow)
+    before falling back to ImageMagick `magick identify`.
     """
     p = Path(path)
     if p.suffix.lower() == ".pdf":
         return get_pdf_dimensions(path)
 
+    # 1. macOS ImageIO header read (microseconds, zero subprocesses, EXIF-aware)
+    if sys.platform == "darwin" and macos_image.is_available():
+        try:
+            w, h = macos_image.get_image_dimensions(p)
+            if w and h:
+                return int(w), int(h)
+        except Exception:
+            pass
+
+    # 2. pyvips header read (if installed)
+    pyvips = _get_pyvips()
+    if pyvips is not None:
+        try:
+            img = pyvips.Image.new_from_file(str(p), access="sequential")
+            w, h = int(img.width), int(img.height)
+            orient = 1
+            if img.get_typeof("orientation") != 0:
+                try:
+                    orient = int(img.get("orientation"))
+                except Exception:
+                    orient = 1
+            if orient in (5, 6, 7, 8):
+                w, h = h, w
+            if w > 0 and h > 0:
+                return w, h
+        except Exception:
+            pass
+
+    # 3. Pillow header read (reads header only without decoding pixels)
+    pil = _get_pil()
+    if pil is not None:
+        Image, _ = pil
+        try:
+            with Image.open(p) as im:
+                w, h = im.size
+                try:
+                    exif = im.getexif()
+                    orient = exif.get(274) if exif else None
+                    if orient in (5, 6, 7, 8):
+                        w, h = h, w
+                except Exception:
+                    pass
+                if w > 0 and h > 0:
+                    return int(w), int(h)
+        except Exception:
+            pass
+
+    # 4. Fallback: ImageMagick identify
     if not which_cached("magick", shutil.which):
         raise RuntimeError("ImageMagick ('magick') is not installed or not in PATH. Please install it with 'brew install imagemagick'.")
     try:
@@ -61,12 +139,206 @@ def get_image_dimensions(path):
         pass
     return None, None
 
+
+def _resize_image_in_process(
+    source: Path,
+    actual_output: Path,
+    w_crop: int,
+    h_crop: int,
+    w_final: int,
+    h_final: int,
+    strip_metadata: bool = False,
+):
+    """In-process image crop/resize via CoreImage -> pyvips -> Pillow.
+
+    Returns (True, "") on success, or (False, reason) so caller falls back to `magick`.
+    """
+    ext_to_target = {
+        ".jpg": "JPG",
+        ".jpeg": "JPG",
+        ".png": "PNG",
+        ".heic": "HEIC",
+        ".heif": "HEIF",
+        ".tif": "TIF",
+        ".tiff": "TIF",
+        ".webp": "WEBP",
+        ".bmp": "BMP",
+        ".gif": "GIF",
+    }
+    target_upper = ext_to_target.get(actual_output.suffix.lower())
+    if not target_upper:
+        return False, ""
+
+    # 1. macOS CoreImage (GPU/Metal accelerated, preserves ICC profiles & HDR gain maps)
+    if (
+        sys.platform == "darwin"
+        and target_upper in macos_image.SUPPORTED_TARGETS
+        and macos_image.is_available()
+    ):
+        ok, _ = macos_image.resize_with_coreimage(
+            source,
+            actual_output,
+            target_upper,
+            w_crop,
+            h_crop,
+            w_final,
+            h_final,
+            strip_metadata=strip_metadata,
+        )
+        if ok and actual_output.exists() and actual_output.stat().st_size > 0:
+            return True, ""
+        if actual_output.exists():
+            try:
+                actual_output.unlink()
+            except Exception:
+                pass
+
+    # 2. pyvips (if installed)
+    pyvips = _get_pyvips()
+    if pyvips is not None and target_upper in ("JPG", "PNG", "WEBP", "TIF", "BMP"):
+        try:
+            img = pyvips.Image.new_from_file(str(source), access="sequential")
+            if source.suffix.lower() == ".gif":
+                if img.get_typeof("n-pages") != 0 and int(img.get("n-pages")) > 1:
+                    return False, "Animated GIF skipped"
+            img = img.autorot()
+            cw = max(1, min(int(w_crop), img.width))
+            ch = max(1, min(int(h_crop), img.height))
+            if cw < img.width or ch < img.height:
+                left = max(0, (img.width - cw) // 2)
+                top = max(0, (img.height - ch) // 2)
+                img = img.crop(left, top, cw, ch)
+            if w_final != img.width or h_final != img.height:
+                img = img.resize(
+                    float(w_final) / float(img.width),
+                    vscale=float(h_final) / float(img.height),
+                )
+            if target_upper in ("JPG", "BMP") and img.hasalpha():
+                img = img.flatten(background=[255, 255, 255])
+            save_kwargs = {}
+            if target_upper in ("JPG", "WEBP"):
+                save_kwargs["Q"] = 90
+            if strip_metadata:
+                save_kwargs["keep"] = "icc"
+            img.write_to_file(str(actual_output), **save_kwargs)
+            if actual_output.exists() and actual_output.stat().st_size > 0:
+                return True, ""
+        except Exception:
+            if actual_output.exists():
+                try:
+                    actual_output.unlink()
+                except Exception:
+                    pass
+
+    # 3. Pillow (non-animated images, LANCZOS resampling, ICC/EXIF preservation)
+    pil = _get_pil()
+    pil_fmt_map = {"JPG": "JPEG", "PNG": "PNG", "WEBP": "WEBP", "TIF": "TIFF", "BMP": "BMP"}
+    if pil is not None and target_upper in pil_fmt_map and source.suffix.lower() not in (".heic", ".heif", ".gif"):
+        Image, ImageOps = pil
+        try:
+            with Image.open(source) as im:
+                if getattr(im, "is_animated", False):
+                    return False, "Animated image skipped"
+                # Force pixel decode so empty/dummy test files fail cleanly and fall back to magick
+                im.load()
+                icc_profile = im.info.get("icc_profile")
+                im = ImageOps.exif_transpose(im)
+                exif_bytes = None
+                if not strip_metadata:
+                    try:
+                        exif = im.getexif()
+                        if exif:
+                            exif_bytes = exif.tobytes()
+                    except Exception:
+                        exif_bytes = im.info.get("exif")
+
+                cw = max(1, min(int(w_crop), im.width))
+                ch = max(1, min(int(h_crop), im.height))
+                if cw < im.width or ch < im.height:
+                    left = max(0, (im.width - cw) // 2)
+                    top = max(0, (im.height - ch) // 2)
+                    im = im.crop((left, top, left + cw, top + ch))
+
+                if int(w_final) != im.width or int(h_final) != im.height:
+                    im = im.resize((int(w_final), int(h_final)), Image.Resampling.LANCZOS)
+
+                has_alpha = (
+                    im.mode in ("RGBA", "LA", "PA", "RGBa", "La")
+                    or "A" in im.getbands()
+                    or "transparency" in im.info
+                )
+                if target_upper in ("JPG", "BMP"):
+                    if has_alpha:
+                        rgba = im.convert("RGBA")
+                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.getchannel("A"))
+                        im = bg
+                    elif im.mode != "RGB":
+                        im = im.convert("RGB")
+                elif target_upper == "WEBP" and im.mode not in ("RGB", "RGBA"):
+                    im = im.convert("RGBA" if has_alpha else "RGB")
+                elif im.mode == "CMYK":
+                    im = im.convert("RGB")
+
+                save_kwargs = {}
+                if target_upper in ("JPG", "WEBP"):
+                    save_kwargs["quality"] = 90
+                if icc_profile and target_upper in ("JPG", "PNG", "WEBP", "TIF"):
+                    save_kwargs["icc_profile"] = icc_profile
+                if exif_bytes and target_upper in ("JPG", "PNG", "WEBP", "TIF"):
+                    save_kwargs["exif"] = exif_bytes
+                im.save(str(actual_output), format=pil_fmt_map[target_upper], **save_kwargs)
+            if actual_output.exists() and actual_output.stat().st_size > 0:
+                return True, ""
+        except Exception:
+            if actual_output.exists():
+                try:
+                    actual_output.unlink()
+                except Exception:
+                    pass
+
+    return False, ""
+
 def get_pdf_dimensions(path):
     """
     Returns orientation-adjusted (width, height) in points of first page of a PDF.
-    Tries ImageMagick identify (with [0] selector) first, then falls back to Ghostscript MediaBox.
+    Tries fast in-process readers (fitz/pypdf), then ImageMagick identify ([0]), then Ghostscript MediaBox.
     """
     path = Path(path)
+
+    # Fast in-process MediaBox lookup (zero subprocesses)
+    fitz = pdf_engine._get_fitz()
+    if fitz is not None:
+        try:
+            with fitz.open(str(path)) as doc:
+                if not getattr(doc, "needs_pass", False) and len(doc) > 0:
+                    rect = doc[0].rect
+                    w = int(round(float(rect.width)))
+                    h = int(round(float(rect.height)))
+                    if w > 0 and h > 0:
+                        return w, h
+        except Exception:
+            pass
+
+    pypdf = pdf_engine._get_pypdf()
+    if pypdf is not None:
+        try:
+            reader = pypdf.PdfReader(str(path))
+            if reader.is_encrypted:
+                reader.decrypt("")
+            if len(reader.pages) > 0:
+                page = reader.pages[0]
+                box = page.mediabox
+                w = int(round(float(box.width)))
+                h = int(round(float(box.height)))
+                rot = int(page.get("/Rotate", 0) or 0) % 360
+                if rot in (90, 270):
+                    w, h = h, w
+                if w > 0 and h > 0:
+                    return w, h
+        except Exception:
+            pass
+
     if which_cached("magick", shutil.which):
         try:
             cmd = ["magick", "identify", "-format", "%w %h %[orientation]", f"{path.resolve()}[0]"]
@@ -586,15 +858,19 @@ def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="a
         if not success and not error:
             error = "Neither Ghostscript ('gs') nor ImageMagick ('magick') is available to resize PDF."
     else:
-        cmd = ["magick", str(f), "-auto-orient"]
-        if crop_needed:
-            cmd += ["-gravity", "center", "-crop", f"{w_crop}x{h_crop}+0+0", "+repage"]
-        if scale_needed:
-            cmd += ["-resize", f"{w_final}x{h_final}!"]
-        if strip_metadata:
-            cmd += ["+profile", "exif,iptc,xmp"]
-        cmd.append(str(actual_output))
-        success, error = run_command(cmd)
+        success, error = _resize_image_in_process(
+            f, actual_output, w_crop, h_crop, w_final, h_final, strip_metadata=strip_metadata
+        )
+        if not success:
+            cmd = ["magick", str(f), "-auto-orient"]
+            if crop_needed:
+                cmd += ["-gravity", "center", "-crop", f"{w_crop}x{h_crop}+0+0", "+repage"]
+            if scale_needed:
+                cmd += ["-resize", f"{w_final}x{h_final}!"]
+            if strip_metadata:
+                cmd += ["+profile", "exif,iptc,xmp"]
+            cmd.append(str(actual_output))
+            success, error = run_command(cmd)
 
     if success and actual_output.exists():
         try:

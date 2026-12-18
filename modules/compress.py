@@ -9,7 +9,7 @@ from customs.console import console
 
 def _normalize_format_choice(format_choice):
     fmt = str(format_choice or "").strip().upper().lstrip(".")
-    return {"TGZ": "TAR.GZ", "TBZ2": "TAR.BZ2", "TXZ": "TAR.XZ"}.get(fmt, fmt)
+    return {"TGZ": "TAR.GZ", "TBZ2": "TAR.BZ2", "TXZ": "TAR.XZ", "TZST": "TAR.ZST"}.get(fmt, fmt)
 
 
 def required_dependencies(format_choice):
@@ -43,6 +43,8 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
         output_name += ".tar.bz2"
     elif format_choice == "TAR.XZ" and not (output_name.lower().endswith(".tar.xz") or output_name.lower().endswith(".txz")):
         output_name += ".tar.xz"
+    elif format_choice == "TAR.ZST" and not (output_name.lower().endswith(".tar.zst") or output_name.lower().endswith(".tzst")):
+        output_name += ".tar.zst"
     elif format_choice == "7Z" and not output_name.lower().endswith(".7z"):
         output_name += ".7z"
     elif format_choice == "RAR" and not output_name.lower().endswith(".rar"):
@@ -115,6 +117,7 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
             "TAR.GZ": "tar",
             "TAR.BZ2": "tar",
             "TAR.XZ": "tar",
+            "TAR.ZST": "tar",
             "7Z": sevenzip_exec,
             "RAR": "rar",
         }.get(format_choice)
@@ -128,6 +131,9 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
                 else:
                     return False, f"Required utility '{required_exec}' is not installed on your system.", None
 
+        fallback_cmd = None
+        tar_extra_env = {}
+
         if format_choice == "ZIP":
             if password:
                 cmd = ["zip", "-P", password, "-r", str(tmp_output)] + rel_paths
@@ -136,11 +142,39 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
         elif format_choice == "TAR":
             cmd = ["tar", "-cf", str(tmp_output), "--"] + rel_paths
         elif format_choice == "TAR.GZ":
-            cmd = ["tar", "-czf", str(tmp_output), "--"] + rel_paths
+            std_cmd = ["tar", "-czf", str(tmp_output), "--"] + rel_paths
+            if which_cached("pigz", shutil.which):
+                cmd = ["tar", "--use-compress-program=pigz", "-cf", str(tmp_output), "--"] + rel_paths
+                fallback_cmd = std_cmd
+            else:
+                cmd = std_cmd
         elif format_choice == "TAR.BZ2":
-            cmd = ["tar", "-cjf", str(tmp_output), "--"] + rel_paths
+            std_cmd = ["tar", "-cjf", str(tmp_output), "--"] + rel_paths
+            bz2_tool = (
+                "lbzip2" if which_cached("lbzip2", shutil.which)
+                else ("pbzip2" if which_cached("pbzip2", shutil.which) else None)
+            )
+            if bz2_tool:
+                cmd = ["tar", f"--use-compress-program={bz2_tool}", "-cf", str(tmp_output), "--"] + rel_paths
+                fallback_cmd = std_cmd
+            else:
+                cmd = std_cmd
         elif format_choice == "TAR.XZ":
-            cmd = ["tar", "-cJf", str(tmp_output), "--"] + rel_paths
+            std_cmd = ["tar", "-cJf", str(tmp_output), "--"] + rel_paths
+            if which_cached("xz", shutil.which):
+                cmd = ["tar", "--use-compress-program=xz", "-cf", str(tmp_output), "--"] + rel_paths
+                tar_extra_env["XZ_OPT"] = "-T0"
+                fallback_cmd = std_cmd
+            else:
+                cmd = std_cmd
+        elif format_choice == "TAR.ZST":
+            std_cmd = ["tar", "--zstd", "-cf", str(tmp_output), "--"] + rel_paths
+            tar_extra_env["ZSTD_NBTHREADS"] = "0"
+            if which_cached("zstd", shutil.which):
+                cmd = ["tar", "--use-compress-program=zstd", "-cf", str(tmp_output), "--"] + rel_paths
+                fallback_cmd = std_cmd
+            else:
+                cmd = std_cmd
         elif format_choice == "7Z":
             cmd = [sevenzip_exec, "a", "-spf", str(tmp_output), "--"] + rel_paths
             if password:
@@ -155,7 +189,16 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
         if format_choice.startswith("TAR"):
             tar_env = os.environ.copy()
             tar_env["COPYFILE_DISABLE"] = "1"
+            for env_k, env_v in tar_extra_env.items():
+                tar_env.setdefault(env_k, env_v)
             success, error = run_command(cmd, cwd=cwd, env=tar_env)
+            if not (success and tmp_output.exists()) and fallback_cmd is not None:
+                if tmp_output.exists():
+                    try:
+                        tmp_output.unlink()
+                    except Exception:
+                        pass
+                success, error = run_command(fallback_cmd, cwd=cwd, env=tar_env)
         else:
             success, error = run_command(cmd, cwd=cwd)
         if success and tmp_output.exists():

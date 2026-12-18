@@ -20,6 +20,11 @@ from customs.run_command import (
     which_cached,
 )
 from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
+from modules.pdf_engine import (
+    get_pdf_page_count_fast,
+    split_pdf_pages_fast,
+    split_pdf_ranges_fast,
+)
 
 CURRENT_SPLIT_FAILED_PARTS: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar("CURRENT_SPLIT_FAILED_PARTS", default=None)
 LAST_SPLIT_FAILED_PARTS = []
@@ -159,23 +164,7 @@ def _run_split_tasks_parallel(
 
 
 def get_pdf_page_count(path):
-    try:
-        if which_cached("mdls", shutil.which):
-            try:
-                result = subprocess.run(["mdls", "-name", "kMDItemNumberOfPages", "-raw", str(path)], capture_output=True, text=True)
-                if result.returncode == 0 and result.stdout.strip() and result.stdout.strip() != "(null)":
-                    return int(result.stdout.strip())
-            except FileNotFoundError:
-                pass
-        if which_cached("gs", shutil.which):
-            resolved_p = Path(path).resolve()
-            cmd = ["gs", "-q", "-dNODISPLAY", "-dSAFER", f"--permit-file-read={resolved_p}", "-c", f"({resolved_p}) (r) file runpdfbegin pdfpagecount = quit"]
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode == 0:
-                return int(result.stdout.strip())
-    except Exception:
-        pass
-    return 0
+    return get_pdf_page_count_fast(path)
 
 def get_media_duration(path):
     try:
@@ -320,22 +309,26 @@ def split_pdf(
             console.print(f"[bold cyan]Splitting into {total_pages} individual pages...[/bold cyan]")
         with tempfile.TemporaryDirectory() as staging_dir_str:
             staging_dir = Path(staging_dir_str)
-            output_pattern = staging_dir / "page_%03d.pdf"
-            cmd = ["gs", "-sDEVICE=pdfwrite", "-o", str(output_pattern), str(path_obj)]
-            success, error = run_command(cmd)
-            if success:
-                staged_files = sorted(staging_dir.glob("page_*.pdf"))
-                if not staged_files:
-                    success = False
-                    error = error or "Ghostscript generated no split pages."
-                else:
-                    for sf in staged_files:
-                        target_f = out_directory / sf.name
-                        shutil.move(str(sf), str(target_f))
-                        record_split_generated_file(target_f)
-                    if interactive:
-                        console.print(f"[bold green]Successfully split into {out_directory.name}/[/bold green]")
-                    return out_directory
+            success, staged_files, error = split_pdf_pages_fast(path_obj, staging_dir)
+            if is_current_request_cancelled():
+                return None
+            if not (success and staged_files):
+                output_pattern = staging_dir / "page_%03d.pdf"
+                cmd = ["gs", "-sDEVICE=pdfwrite", "-o", str(output_pattern), str(path_obj)]
+                success, error = run_command(cmd)
+                if success:
+                    staged_files = sorted(staging_dir.glob("page_*.pdf"))
+                    if not staged_files:
+                        success = False
+                        error = error or "Ghostscript generated no split pages."
+            if success and staged_files:
+                for sf in staged_files:
+                    target_f = out_directory / sf.name
+                    shutil.move(str(sf), str(target_f))
+                    record_split_generated_file(target_f)
+                if interactive:
+                    console.print(f"[bold green]Successfully split into {out_directory.name}/[/bold green]")
+                return out_directory
             record_split_failed_parts([{"part": 1, "error": error or "Failed to split PDF"}])
             if interactive:
                 console.print(f"[bold red]FAILED to split PDF[/bold red]")
@@ -354,16 +347,39 @@ def split_pdf(
             if not page_ranges:
                 return None
 
+        range_specs = []
+        labels_by_idx = {}
         tasks = []
         for idx, (start, end) in enumerate(page_ranges, 1):
             out_file = out_directory / f"part_{idx}_{start}-{end}.pdf"
+            label = f"Part {idx} (Pages {start}-{end})"
+            range_specs.append((idx, start, end, out_file))
+            labels_by_idx[idx] = label
             cmd = ["gs", "-sDEVICE=pdfwrite", "-o", str(out_file), f"-dFirstPage={start}", f"-dLastPage={end}", str(path_obj)]
-            tasks.append((idx, f"Part {idx} (Pages {start}-{end})", lambda c=cmd: run_command(c), out_file))
-        any_success = _run_split_tasks_parallel(
-            tasks,
-            interactive=interactive,
-            default_error="Failed to extract page range",
-        )
+            tasks.append((idx, label, lambda c=cmd: run_command(c), out_file))
+
+        handled, fast_results = split_pdf_ranges_fast(path_obj, range_specs)
+        if handled:
+            any_success = False
+            failed_parts = []
+            for part_idx, out_file, ok, err in fast_results:
+                label = labels_by_idx[part_idx]
+                if ok and out_file.exists():
+                    record_split_generated_file(out_file)
+                    if interactive:
+                        console.print(f" [bold green]✓[/bold green] {label}: [bold green]DONE[/bold green]")
+                    any_success = True
+                else:
+                    failed_parts.append({"part": part_idx, "error": err or "Failed to extract page range"})
+                    if interactive:
+                        console.print(f" [bold red]✗[/bold red] {label}: [bold red]FAILED[/bold red]")
+            record_split_failed_parts(failed_parts)
+        else:
+            any_success = _run_split_tasks_parallel(
+                tasks,
+                interactive=interactive,
+                default_error="Failed to extract page range",
+            )
 
         if any_success:
             if interactive:
@@ -394,19 +410,42 @@ def split_pdf(
         base_size = total_pages // parts_count
         remainder = total_pages % parts_count
         current_page = 1
+        range_specs = []
+        labels_by_idx = {}
         tasks = []
         for i in range(parts_count):
             count = base_size + (1 if i < remainder else 0)
             end_page = current_page + count - 1
             out_file = out_directory / f"part_{i+1}_{current_page}-{end_page}.pdf"
+            label = f"Part {i+1} (Pages {current_page}-{end_page})"
+            range_specs.append((i + 1, current_page, end_page, out_file))
+            labels_by_idx[i + 1] = label
             cmd = ["gs", "-sDEVICE=pdfwrite", "-o", str(out_file), f"-dFirstPage={current_page}", f"-dLastPage={end_page}", str(path_obj)]
-            tasks.append((i + 1, f"Part {i+1} (Pages {current_page}-{end_page})", lambda c=cmd: run_command(c), out_file))
+            tasks.append((i + 1, label, lambda c=cmd: run_command(c), out_file))
             current_page = end_page + 1
-        any_success = _run_split_tasks_parallel(
-            tasks,
-            interactive=interactive,
-            default_error="Failed to extract page segment",
-        )
+
+        handled, fast_results = split_pdf_ranges_fast(path_obj, range_specs)
+        if handled:
+            any_success = False
+            failed_parts = []
+            for part_idx, out_file, ok, err in fast_results:
+                label = labels_by_idx[part_idx]
+                if ok and out_file.exists():
+                    record_split_generated_file(out_file)
+                    if interactive:
+                        console.print(f" [bold green]✓[/bold green] {label}: [bold green]DONE[/bold green]")
+                    any_success = True
+                else:
+                    failed_parts.append({"part": part_idx, "error": err or "Failed to extract page segment"})
+                    if interactive:
+                        console.print(f" [bold red]✗[/bold red] {label}: [bold red]FAILED[/bold red]")
+            record_split_failed_parts(failed_parts)
+        else:
+            any_success = _run_split_tasks_parallel(
+                tasks,
+                interactive=interactive,
+                default_error="Failed to extract page segment",
+            )
 
         if any_success:
             if interactive:

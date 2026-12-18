@@ -47,7 +47,9 @@ def decompress(path, output_dir=None, password=None):
         sevenzip_exec = "7zz"
 
     ext = path_obj.name.lower()
-    
+    fallback_cmd = None
+    cmd_env = None
+
     if ext.endswith(".zip"):
         if not which_cached("unzip", shutil.which):
             return False, "Required utility 'unzip' is not installed on your system.", None
@@ -61,13 +63,38 @@ def decompress(path, output_dir=None, password=None):
         if not which_cached("tar", shutil.which):
             return False, "Required utility 'tar' is not installed on your system.", None
         if ext.endswith(".tar.gz") or ext.endswith(".tgz"):
-            cmd = ["tar", "-xzf", str(path_obj), "-C", str(output_dir)]
+            std_cmd = ["tar", "-xzf", str(path_obj), "-C", str(output_dir)]
+            if which_cached("pigz", shutil.which):
+                cmd = ["tar", "--use-compress-program=pigz -d", "-xf", str(path_obj), "-C", str(output_dir)]
+                fallback_cmd = std_cmd
+            else:
+                cmd = std_cmd
         elif ext.endswith(".tar.bz2") or ext.endswith(".tbz2"):
-            cmd = ["tar", "-xjf", str(path_obj), "-C", str(output_dir)]
+            std_cmd = ["tar", "-xjf", str(path_obj), "-C", str(output_dir)]
+            bz2_tool = (
+                "lbzip2" if which_cached("lbzip2", shutil.which)
+                else ("pbzip2" if which_cached("pbzip2", shutil.which) else None)
+            )
+            if bz2_tool:
+                cmd = ["tar", f"--use-compress-program={bz2_tool} -d", "-xf", str(path_obj), "-C", str(output_dir)]
+                fallback_cmd = std_cmd
+            else:
+                cmd = std_cmd
         elif ext.endswith(".tar.xz") or ext.endswith(".txz"):
-            cmd = ["tar", "-xJf", str(path_obj), "-C", str(output_dir)]
+            std_cmd = ["tar", "-xJf", str(path_obj), "-C", str(output_dir)]
+            if which_cached("xz", shutil.which):
+                cmd_env = os.environ.copy()
+                cmd_env.setdefault("XZ_OPT", "-T0")
+                cmd = ["tar", "--use-compress-program=xz -d", "-xf", str(path_obj), "-C", str(output_dir)]
+                fallback_cmd = std_cmd
+            else:
+                cmd = std_cmd
         elif ext.endswith(".tar.zst") or ext.endswith(".tzst"):
+            cmd_env = os.environ.copy()
+            cmd_env.setdefault("ZSTD_NBTHREADS", "0")
             cmd = ["tar", "--zstd", "-xf", str(path_obj), "-C", str(output_dir)]
+            if which_cached("zstd", shutil.which):
+                fallback_cmd = ["tar", "--use-compress-program=zstd -d", "-xf", str(path_obj), "-C", str(output_dir)]
         else:
             cmd = ["tar", "-xf", str(path_obj), "-C", str(output_dir)]
     elif ext.endswith(".7z"):
@@ -92,7 +119,14 @@ def decompress(path, output_dir=None, password=None):
                 shutil.rmtree(output_dir)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    success, error = run_command(cmd, cwd=cwd)
+    if cmd_env is not None:
+        success, error = run_command(cmd, cwd=cwd, env=cmd_env)
+        if not success and fallback_cmd is not None:
+            success, error = run_command(fallback_cmd, cwd=cwd, env=cmd_env)
+    else:
+        success, error = run_command(cmd, cwd=cwd)
+        if not success and fallback_cmd is not None:
+            success, error = run_command(fallback_cmd, cwd=cwd)
     return success, error, output_dir
 
 

@@ -11,6 +11,143 @@ from modules import macos_image
 _SINGLE_FRAME_TARGETS = frozenset({"JPG", "PNG", "BMP", "HEIC", "HEIF", "AVIF"})
 _PRIMARY_FRAME_SOURCES = frozenset({".heic", ".heif", ".dng", ".arw", ".avif"})
 _MAGICK_STRIP_FLAGS = ("+profile", "!icc,*")
+_IN_PROCESS_TARGETS = frozenset({"JPG", "PNG", "WEBP", "BMP", "TIF"})
+_IN_PROCESS_SKIP_SOURCES = frozenset({".svg", ".arw", ".dng", ".heic", ".heif", ".avif"})
+
+_UNLOADED = object()
+_PYVIPS_MOD = _UNLOADED
+_PIL_MOD = _UNLOADED
+
+
+def _get_pyvips():
+    global _PYVIPS_MOD
+    if _PYVIPS_MOD is _UNLOADED:
+        try:
+            import pyvips  # type: ignore
+            _PYVIPS_MOD = pyvips
+        except Exception:
+            _PYVIPS_MOD = None
+    return _PYVIPS_MOD
+
+
+def _get_pil():
+    global _PIL_MOD
+    if _PIL_MOD is _UNLOADED:
+        try:
+            from PIL import Image, ImageOps  # type: ignore
+            _PIL_MOD = (Image, ImageOps)
+        except Exception:
+            _PIL_MOD = None
+    return _PIL_MOD
+
+
+def _prepare_pil_image(im, target_upper: str, pil_image_mod):
+    has_alpha = (
+        im.mode in ("RGBA", "LA", "PA", "RGBa", "La")
+        or "A" in im.getbands()
+        or "transparency" in im.info
+    )
+    if target_upper in ("JPG", "BMP"):
+        if has_alpha:
+            rgba = im.convert("RGBA")
+            bg = pil_image_mod.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.getchannel("A"))
+            return bg
+        if im.mode != "RGB":
+            return im.convert("RGB")
+        return im
+    if target_upper == "WEBP":
+        if im.mode not in ("RGB", "RGBA"):
+            return im.convert("RGBA" if has_alpha else "RGB")
+        return im
+    if im.mode == "CMYK":
+        return im.convert("RGB")
+    return im
+
+
+def _convert_image_in_process(
+    source: Path,
+    output: Path,
+    target_upper: str,
+    strip_metadata: bool = False,
+):
+    """In-process raster conversion via libvips (pyvips) or Pillow.
+
+    Skips SVG, RAW (.arw/.dng), HEIC/HEIF/AVIF, and animated GIFs, preserves
+    EXIF orientation and ICC profiles, and flattens transparency over white
+    for JPG/BMP. Returns (True, "") on success or (False, reason) for fallback.
+    """
+    if target_upper not in _IN_PROCESS_TARGETS:
+        return False, f"Target {target_upper} not handled in-process"
+    if source.suffix.lower() in _IN_PROCESS_SKIP_SOURCES:
+        return False, f"Source {source.suffix} skipped by in-process path"
+
+    # 1. pyvips (libvips C library, fastest if installed)
+    pyvips = _get_pyvips()
+    if pyvips is not None:
+        try:
+            img = pyvips.Image.new_from_file(str(source), access="sequential")
+            if source.suffix.lower() == ".gif":
+                if img.get_typeof("n-pages") != 0 and int(img.get("n-pages")) > 1:
+                    return False, "Animated GIF skipped"
+            img = img.autorot()
+            if target_upper in ("JPG", "BMP") and img.hasalpha():
+                img = img.flatten(background=[255, 255, 255])
+            save_kwargs = {}
+            if target_upper in ("JPG", "WEBP"):
+                save_kwargs["Q"] = 90
+            if strip_metadata:
+                save_kwargs["keep"] = "icc"
+            img.write_to_file(str(output), **save_kwargs)
+            if output.exists() and output.stat().st_size > 0:
+                return True, ""
+        except Exception:
+            if output.exists():
+                try:
+                    output.unlink()
+                except Exception:
+                    pass
+
+    # 2. Pillow (PIL.Image)
+    pil = _get_pil()
+    if pil is not None:
+        Image, ImageOps = pil
+        fmt_map = {"JPG": "JPEG", "PNG": "PNG", "WEBP": "WEBP", "BMP": "BMP", "TIF": "TIFF"}
+        try:
+            with Image.open(source) as im:
+                if getattr(im, "is_animated", False):
+                    return False, "Animated image skipped"
+                # Force pixel decode so truncated/dummy bytes in tests fall back cleanly
+                im.load()
+                icc_profile = im.info.get("icc_profile")
+                im = ImageOps.exif_transpose(im)
+                exif_bytes = None
+                if not strip_metadata:
+                    try:
+                        exif = im.getexif()
+                        if exif:
+                            exif_bytes = exif.tobytes()
+                    except Exception:
+                        exif_bytes = im.info.get("exif")
+                out_im = _prepare_pil_image(im, target_upper, Image)
+                save_kwargs = {}
+                if target_upper in ("JPG", "WEBP"):
+                    save_kwargs["quality"] = 90
+                if icc_profile and target_upper in ("JPG", "PNG", "WEBP", "TIF"):
+                    save_kwargs["icc_profile"] = icc_profile
+                if exif_bytes and target_upper in ("JPG", "PNG", "WEBP", "TIF"):
+                    save_kwargs["exif"] = exif_bytes
+                out_im.save(str(output), format=fmt_map[target_upper], **save_kwargs)
+            if output.exists() and output.stat().st_size > 0:
+                return True, ""
+        except Exception:
+            if output.exists():
+                try:
+                    output.unlink()
+                except Exception:
+                    pass
+
+    return False, ""
 
 
 def _magick_input_arg(source: Path, target_upper: str) -> str:
@@ -195,6 +332,16 @@ def convert_image(source, target_ext, strip_metadata=False):
             res, err = macos_image.convert_with_coreimage(
                 source, output, target_upper, strip_metadata=strip_metadata
             )
+
+        # In-process raster fast path (pyvips -> Pillow) for formats/platforms not handled by CoreImage
+        if source.suffix.lower() != ".svg" and not res:
+            ok_ip, err_ip = _convert_image_in_process(
+                source, output, target_upper, strip_metadata=strip_metadata
+            )
+            if ok_ip:
+                res, err = True, ""
+            elif err_ip and not err:
+                err = err_ip
 
         # Fallback on macOS: sips / ImageMagick when CoreImage did not handle the conversion
         if source.suffix.lower() != ".svg" and not res and sys.platform == "darwin" and which_cached("sips", shutil.which):
