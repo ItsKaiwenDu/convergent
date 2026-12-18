@@ -676,7 +676,9 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
         num_files = len(files)
         if interactive and num_files > 50:
             console.print(f"\n[bold yellow]Found {num_files} files. Proceed? (y/n)[/bold yellow]")
-            if get_char("   Choice: ").lower() != 'y':
+            choice = get_char("   Choice: ")
+            console.print()
+            if choice.lower() != 'y':
                 console.print("[yellow]Operation cancelled.[/yellow]")
                 return []
 

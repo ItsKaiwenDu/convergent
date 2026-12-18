@@ -112,6 +112,16 @@ class TestCheckDeps(unittest.TestCase):
         from modules.image import required_dependencies
 
         with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.macos_image.is_available", return_value=True), \
+             patch("modules.image.shutil.which", return_value="/usr/bin/sips"):
+            self.assertEqual(required_dependencies("PNG", "JPG"), [])
+            self.assertEqual(required_dependencies("PNG", "HEIC"), [])
+            self.assertEqual(required_dependencies("PNG", "JPG", strip_metadata=True), [])
+            self.assertEqual(required_dependencies("PNG", "PDF"), [])
+            self.assertEqual(required_dependencies("PNG", "PDF", strip_metadata=True), ["imagemagick"])
+
+        with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.macos_image.is_available", return_value=False), \
              patch("modules.image.shutil.which", return_value="/usr/bin/sips"):
             self.assertEqual(required_dependencies("PNG", "JPG"), [])
             self.assertEqual(required_dependencies("PNG", "PDF"), [])

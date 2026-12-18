@@ -145,6 +145,7 @@ class TestImageAndOCR(unittest.TestCase):
             return True, ""
 
         with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.macos_image.is_available", return_value=False), \
              patch("modules.image.shutil.which", side_effect=lambda c: f"/usr/local/bin/{c}" if c in ("sips", "magick") else None), \
              patch("modules.image.run_command", side_effect=fake_strip_cmd) as mock_cmd:
             success, _ = image.convert_image(src_img, "JPG", strip_metadata=True)
@@ -153,8 +154,10 @@ class TestImageAndOCR(unittest.TestCase):
             strip_call_args = mock_cmd.call_args_list[0][0][0]
             self.assertEqual(strip_call_args[0], "magick")
             self.assertIn("-auto-orient", strip_call_args)
-            self.assertIn("-strip", strip_call_args)
-            self.assertLess(strip_call_args.index("-auto-orient"), strip_call_args.index("-strip"))
+            self.assertIn("+profile", strip_call_args)
+            self.assertIn("!icc,*", strip_call_args)
+            self.assertNotIn("-strip", strip_call_args)
+            self.assertLess(strip_call_args.index("-auto-orient"), strip_call_args.index("+profile"))
 
     def test_convert_heic_delegates_to_convert_image(self):
         src_heic = self.dir_path / "photo.heic"
@@ -165,16 +168,21 @@ class TestImageAndOCR(unittest.TestCase):
             return True, ""
 
         with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.macos_image.is_available", return_value=False), \
              patch("modules.image.shutil.which", side_effect=lambda c: f"/usr/local/bin/{c}" if c in ("sips", "magick") else None), \
              patch("modules.image.run_command", side_effect=fake_run) as mock_cmd:
             ok, err = image.convert_heic(src_heic, "JPG", strip_metadata=True)
             self.assertTrue(ok, err)
             self.assertEqual(mock_cmd.call_count, 1)
-            self.assertEqual(mock_cmd.call_args[0][0][0], "magick")
-            self.assertIn("-strip", mock_cmd.call_args[0][0])
+            magick_args = mock_cmd.call_args[0][0]
+            self.assertEqual(magick_args[0], "magick")
+            self.assertEqual(magick_args[1], f"{src_heic}[0]")
+            self.assertIn("+profile", magick_args)
+            self.assertIn("!icc,*", magick_args)
 
         mock_proc = MagicMock(stdout="  orientation: 6\n")
         with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.macos_image.is_available", return_value=False), \
              patch("modules.image.shutil.which", side_effect=lambda c: "/usr/bin/sips" if c == "sips" else None), \
              patch("modules.image.subprocess.run", return_value=mock_proc), \
              patch("modules.image.run_command", side_effect=fake_run) as mock_cmd:
@@ -313,6 +321,7 @@ class TestImageAndOCR(unittest.TestCase):
 
         mock_proc = MagicMock(stdout="  orientation: 6\n")
         with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.macos_image.is_available", return_value=False), \
              patch("modules.image.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("sips", "magick") else None), \
              patch("modules.image.subprocess.run", return_value=mock_proc), \
              patch("modules.image.run_command", side_effect=fake_run):
@@ -321,6 +330,103 @@ class TestImageAndOCR(unittest.TestCase):
         self.assertEqual(cmds[0][0], "magick")
         self.assertIn("-auto-orient", cmds[0])
         self.assertNotIn("-strip", cmds[0])
+
+    def test_magick_input_arg_primary_frame_selection(self):
+        self.assertEqual(image._magick_input_arg(Path("/tmp/a.HEIC"), "JPG"), "/tmp/a.HEIC[0]")
+        self.assertEqual(image._magick_input_arg(Path("/tmp/a.HEIC"), "WEBP"), "/tmp/a.HEIC[0]")
+        self.assertEqual(image._magick_input_arg(Path("/tmp/a.DNG"), "TIF"), "/tmp/a.DNG[0]")
+        self.assertEqual(image._magick_input_arg(Path("/tmp/anim.gif"), "WEBP"), "/tmp/anim.gif")
+        self.assertEqual(image._magick_input_arg(Path("/tmp/pages.tif"), "PDF"), "/tmp/pages.tif")
+
+    def test_raw_orientation_does_not_bypass_sips_into_magick(self):
+        raw_dng = self.dir_path / "portrait.dng"
+        raw_dng.write_bytes(b"fake-dng")
+        out_jpg = self.dir_path / "portrait.jpg"
+        cmds = []
+
+        def fake_run(cmd, cwd=None):
+            cmds.append(cmd)
+            out_jpg.write_bytes(b"jpg-bytes")
+            return True, ""
+
+        mock_proc = MagicMock(stdout="  orientation: 8\n")
+        with patch("modules.image.sys.platform", "darwin"), \
+             patch("modules.image.macos_image.is_available", return_value=False), \
+             patch("modules.image.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("sips", "magick") else None), \
+             patch("modules.image.subprocess.run", return_value=mock_proc), \
+             patch("modules.image.run_command", side_effect=fake_run):
+            ok, err = image.convert_image(raw_dng, "JPG", strip_metadata=False)
+        self.assertTrue(ok, err)
+        self.assertEqual(cmds[0][0], "sips")
+
+    def test_coreimage_preserves_display_p3_alpha_and_orientation_macos(self):
+        if sys.platform != "darwin" or not image.macos_image.is_available():
+            self.skipTest("macOS CoreImage bridge not available")
+        if not shutil.which("magick") or not shutil.which("sips"):
+            self.skipTest("magick/sips required to synthesize test fixtures")
+
+        # 1. Display P3 image -> JPG with strip_metadata=True preserves Display P3 profile
+        p3_src = self.dir_path / "p3_sample.png"
+        p3_icc = Path("/System/Library/ColorSync/Profiles/Display P3.icc")
+        if not p3_icc.exists():
+            self.skipTest("Display P3 ICC profile not found on host")
+        subprocess.run(
+            ["magick", "-size", "32x24", "xc:rgb(200,40,40)", "-profile", str(p3_icc), str(p3_src)],
+            check=True,
+        )
+        ok, err = image.convert_image(p3_src, "JPG", strip_metadata=True)
+        self.assertTrue(ok, err)
+        p3_out = self.dir_path / "p3_sample.jpg"
+        self.assertTrue(p3_out.exists())
+        sips_info = subprocess.run(["sips", "-g", "profile", str(p3_out)], capture_output=True, text=True, check=True).stdout
+        self.assertIn("Display P3", sips_info)
+
+        # 2. Transparent RGBA PNG -> JPG flattens alpha over white (not black)
+        alpha_src = self.dir_path / "alpha.png"
+        subprocess.run(
+            ["magick", "-size", "16x16", "xc:none", str(alpha_src)],
+            check=True,
+        )
+        ok, err = image.convert_image(alpha_src, "JPG", strip_metadata=False)
+        self.assertTrue(ok, err)
+        alpha_out = self.dir_path / "alpha.jpg"
+        px = subprocess.run(
+            ["magick", str(alpha_out), "-format", "%[fx:int(255*u.r)],%[fx:int(255*u.g)],%[fx:int(255*u.b)]", "info:"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(px, "255,255,255")
+
+        # 3. Portrait EXIF Orientation=6 JPEG -> PNG bakes rotation into pixel dimensions
+        import struct
+        rot_src = self.dir_path / "rot6.jpg"
+        subprocess.run(["magick", "-size", "32x16", "xc:blue", str(rot_src)], check=True)
+        tiff = (
+            b"II" + struct.pack("<HI", 42, 8)
+            + struct.pack("<H", 1)
+            + struct.pack("<HHII", 0x0112, 3, 1, 6)
+            + struct.pack("<I", 0)
+        )
+        app1_payload = b"Exif\x00\x00" + tiff
+        app1_seg = b"\xff\xe1" + struct.pack(">H", len(app1_payload) + 2) + app1_payload
+        raw_jpg = rot_src.read_bytes()
+        rot_src.write_bytes(raw_jpg[:2] + app1_seg + raw_jpg[2:])
+        ok, err = image.convert_image(rot_src, "PNG", strip_metadata=False)
+        self.assertTrue(ok, err)
+        rot_out = self.dir_path / "rot6.png"
+        dims = subprocess.run(
+            ["magick", "identify", "-format", "%wx%h", str(rot_out)],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(dims, "16x32")
+
+        # 4. SDR sRGB PNG -> JPG stays sRGB
+        srgb_src = self.dir_path / "srgb_sample.png"
+        subprocess.run(["magick", "-size", "24x24", "xc:rgb(50,120,200)", str(srgb_src)], check=True)
+        ok, err = image.convert_image(srgb_src, "JPG", strip_metadata=True)
+        self.assertTrue(ok, err)
+        srgb_out = self.dir_path / "srgb_sample.jpg"
+        sips_srgb = subprocess.run(["sips", "-g", "profile", str(srgb_out)], capture_output=True, text=True, check=True).stdout
+        self.assertIn("sRGB", sips_srgb)
 
     def test_read_jpeg_exif_orientation_parses_ifd0_tag(self):
         import struct

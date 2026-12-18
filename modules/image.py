@@ -6,11 +6,31 @@ import sys
 import shutil
 from pathlib import Path
 from customs.run_command import run_command
+from modules import macos_image
+
+_SINGLE_FRAME_TARGETS = frozenset({"JPG", "PNG", "BMP", "HEIC", "HEIF", "AVIF"})
+_PRIMARY_FRAME_SOURCES = frozenset({".heic", ".heif", ".dng", ".arw", ".avif"})
+_MAGICK_STRIP_FLAGS = ("+profile", "!icc,*")
+
+
+def _magick_input_arg(source: Path, target_upper: str) -> str:
+    """Select primary frame [0] when converting multi-image containers to single-frame targets."""
+    if target_upper in _SINGLE_FRAME_TARGETS or source.suffix.lower() in _PRIMARY_FRAME_SOURCES:
+        return f"{source}[0]"
+    return str(source)
+
 
 def required_dependencies(source_format, target_format, strip_metadata=False, **options):
-    native = (sys.platform == "darwin" and shutil.which("sips")
-              and source_format != "SVG" and target_format in ("JPG", "PNG", "TIF", "BMP", "GIF", "PDF"))
-    return [] if native and not strip_metadata else ["imagemagick"]
+    if sys.platform == "darwin" and source_format != "SVG":
+        if macos_image.is_available() and target_format in macos_image.SUPPORTED_TARGETS:
+            return []
+        if (
+            shutil.which("sips")
+            and target_format in ("JPG", "PNG", "TIF", "BMP", "GIF", "PDF")
+            and not strip_metadata
+        ):
+            return []
+    return ["imagemagick"]
 
 
 def convert_heic(source, target_ext, strip_metadata=False):
@@ -151,7 +171,7 @@ def convert_image(source, target_ext, strip_metadata=False):
                 base_flags = [cmd_name, "-density", "300", "-background", "none"]
                 post_flags = []
             if strip_metadata:
-                post_flags.append("-strip")
+                post_flags.extend(_MAGICK_STRIP_FLAGS)
             cmd = base_flags + [str(source)] + post_flags + [str(output)]
             res, err = run_command(cmd)
             if not res and err and "must specify image size" in err.lower():
@@ -164,8 +184,18 @@ def convert_image(source, target_ext, strip_metadata=False):
                     "(Hint: system/Freetype font missing for SVG <text>; install system fonts or rasterize/outline text in the SVG.)"
                 )
 
-        # Use sips on macOS when available for supported formats
-        elif sys.platform == "darwin" and shutil.which("sips"):
+        # Prefer macOS CoreImage / ImageIO for supported raster targets (preserves ICC profiles & HDR gain maps)
+        elif (
+            sys.platform == "darwin"
+            and target_upper in macos_image.SUPPORTED_TARGETS
+            and macos_image.is_available()
+        ):
+            res, err = macos_image.convert_with_coreimage(
+                source, output, target_upper, strip_metadata=strip_metadata
+            )
+
+        # Fallback on macOS: sips / ImageMagick when CoreImage did not handle the conversion
+        if source.suffix.lower() != ".svg" and not res and sys.platform == "darwin" and shutil.which("sips"):
             sips_targets = {
                 "JPG": "jpeg",
                 "PNG": "png",
@@ -175,6 +205,7 @@ def convert_image(source, target_ext, strip_metadata=False):
                 "PDF": "pdf"
             }
             is_raw = source.suffix.lower() in (".arw", ".dng")
+            magick_src = _magick_input_arg(source, target_upper)
             if is_raw and (target_upper not in sips_targets or (strip_metadata and has_magick)):
                 # Convert raw to temp PNG first using sips, then use magick to convert PNG to target
                 temp_png = source.with_suffix(".temp.png")
@@ -185,7 +216,7 @@ def convert_image(source, target_ext, strip_metadata=False):
                     else:
                         cmd = [cmd_name, str(temp_png), "-auto-orient"]
                         if strip_metadata:
-                            cmd.append("-strip")
+                            cmd.extend(_MAGICK_STRIP_FLAGS)
                         cmd.append(str(output))
                         res, err = run_command(cmd)
                 finally:
@@ -193,9 +224,9 @@ def convert_image(source, target_ext, strip_metadata=False):
                         temp_png.unlink()
             elif target_upper in sips_targets and not strip_metadata:
                 orient_flags = _get_sips_orientation_flags(source)
-                if orient_flags and has_magick:
+                if orient_flags and has_magick and not is_raw:
                     # Bake EXIF rotation into pixels cleanly without stripping metadata
-                    cmd = [cmd_name, str(source), "-auto-orient", str(output)]
+                    cmd = [cmd_name, magick_src, "-auto-orient", str(output)]
                     res, err = run_command(cmd)
                 else:
                     sips_cmd = ["sips", "-s", "format", sips_targets[target_upper]]
@@ -205,20 +236,20 @@ def convert_image(source, target_ext, strip_metadata=False):
                     res, err = run_command(sips_cmd)
                     if res and (not output.exists() or output.stat().st_size == 0):
                         res, err = False, err or f"sips produced no valid output for {source.name}."
-                    elif not res and has_magick:
+                    elif not res and has_magick and not is_raw:
                         # Fallback to ImageMagick if sips fails
-                        cmd = [cmd_name, str(source), "-auto-orient", str(output)]
+                        cmd = [cmd_name, magick_src, "-auto-orient", str(output)]
                         res, err = run_command(cmd)
             else:
-                cmd = [cmd_name, str(source), "-auto-orient"]
+                cmd = [cmd_name, magick_src, "-auto-orient"]
                 if strip_metadata:
-                    cmd.append("-strip")
+                    cmd.extend(_MAGICK_STRIP_FLAGS)
                 cmd.append(str(output))
                 res, err = run_command(cmd)
-        else:
-            cmd = [cmd_name, str(source), "-auto-orient"]
+        elif source.suffix.lower() != ".svg" and not res and (has_magick or not err):
+            cmd = [cmd_name, _magick_input_arg(source, target_upper), "-auto-orient"]
             if strip_metadata:
-                cmd.append("-strip")
+                cmd.extend(_MAGICK_STRIP_FLAGS)
             cmd.append(str(output))
             res, err = run_command(cmd)
 
