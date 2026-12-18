@@ -9,7 +9,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from customs.file_process import get_convergent_tmp_dir, is_ignored_system_file
-from customs.console import console, get_input, get_char, prompt_paths, clean_paths, prompt_destination, flush_stdin
+from customs.console import console, get_input, get_char, prompt_paths, clean_paths, prompt_destination, flush_stdin, create_progress
 from customs.run_command import get_last_command_stderr, get_last_command_stdout, run_command, send_to_trash, which_cached
 from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
 from modules.pdf_engine import get_pdf_page_count_fast, merge_pdfs_fast
@@ -413,30 +413,34 @@ def combine_pdfs(paths, output_path=None, interactive=True):
         return None
 
     tmp_dest = dest_path.parent / f".tmp_{uuid.uuid4().hex[:8]}_{dest_path.name}"
-    success, error = merge_pdfs_fast(pdf_files, tmp_dest)
-    is_encrypted_error = "encrypted pdf" in (error or "").lower()
-    if not (success and tmp_dest.exists()) and not is_encrypted_error:
-        cmd = ["gs", "-dNOPAUSE", "-sDEVICE=pdfwrite", f"-sOUTPUTFILE={tmp_dest}", "-dBATCH"] + [str(f) for f in pdf_files]
-        success, error = run_command(cmd)
-        if success:
-            gs_diag = f"{get_last_command_stderr()}\n{get_last_command_stdout()}".lower()
-            if any(marker in gs_diag for marker in (
-                "requires a password",
-                "password for access",
-                "incorrect password",
-                "couldn't initialise file",
-                "cannot decrypt",
-            )):
-                success = False
-                error = "Encrypted or unreadable PDF encountered during merge."
-            elif tmp_dest.exists():
-                input_counts = [get_pdf_page_count_fast(f, allow_subprocess=False) for f in pdf_files]
-                if all(c > 0 for c in input_counts):
-                    merged_count = get_pdf_page_count_fast(tmp_dest, allow_subprocess=False)
-                    expected_count = sum(input_counts)
-                    if 0 < merged_count < expected_count:
-                        success = False
-                        error = f"Ghostscript merged {merged_count} of {expected_count} expected pages; aborting to avoid silent data loss."
+    with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+        task = progress.add_task(f"Combining {len(pdf_files)} PDFs...", total=None)
+        success, error = merge_pdfs_fast(pdf_files, tmp_dest)
+        is_encrypted_error = "encrypted pdf" in (error or "").lower()
+        if not (success and tmp_dest.exists()) and not is_encrypted_error:
+            cmd = ["gs", "-dNOPAUSE", "-sDEVICE=pdfwrite", f"-sOUTPUTFILE={tmp_dest}", "-dBATCH"] + [str(f) for f in pdf_files]
+            success, error = run_command(cmd)
+            if success:
+                gs_diag = f"{get_last_command_stderr()}\n{get_last_command_stdout()}".lower()
+                if any(marker in gs_diag for marker in (
+                    "requires a password",
+                    "password for access",
+                    "incorrect password",
+                    "couldn't initialise file",
+                    "cannot decrypt",
+                )):
+                    success = False
+                    error = "Encrypted or unreadable PDF encountered during merge."
+                elif tmp_dest.exists():
+                    input_counts = [get_pdf_page_count_fast(f, allow_subprocess=False) for f in pdf_files]
+                    if all(c > 0 for c in input_counts):
+                        merged_count = get_pdf_page_count_fast(tmp_dest, allow_subprocess=False)
+                        expected_count = sum(input_counts)
+                        if 0 < merged_count < expected_count:
+                            success = False
+                            error = f"Ghostscript merged {merged_count} of {expected_count} expected pages; aborting to avoid silent data loss."
+        if success and tmp_dest.exists():
+            progress.update(task, total=1, completed=1)
     if success and tmp_dest.exists():
         try:
             shutil.move(str(tmp_dest), str(dest_path))
@@ -688,13 +692,17 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
         return None
 
     try:
-        if is_mixed_video:
-            success, error = run_filter_complex_concat()
-        else:
-            cmd = ["ffmpeg", "-f", "concat", "-safe", "0", "-i", str(temp_txt_path), "-c", "copy", "-y", "-loglevel", "error", str(tmp_dest)]
-            success, error = run_command(cmd)
-            if not success:
+        with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+            task = progress.add_task(f"Combining {len(video_files)} videos...", total=None)
+            if is_mixed_video:
                 success, error = run_filter_complex_concat()
+            else:
+                cmd = ["ffmpeg", "-f", "concat", "-safe", "0", "-i", str(temp_txt_path), "-c", "copy", "-y", "-loglevel", "error", str(tmp_dest)]
+                success, error = run_command(cmd)
+                if not success:
+                    success, error = run_filter_complex_concat()
+            if success and tmp_dest.exists():
+                progress.update(task, total=1, completed=1)
     finally:
         if temp_txt_path.exists():
             try:
@@ -801,7 +809,11 @@ def combine_audios(paths, output_path=None, interactive=True):
             filter_inputs.append(f"[{idx}:a]")
         filter_str = f"{''.join(filter_inputs)}concat=n={len(audio_files)}:v=0:a=1[outa]"
         cmd = ["ffmpeg"] + input_args + ["-filter_complex", filter_str, "-map", "[outa]", "-y", "-loglevel", "error", str(tmp_dest)]
-        success, error = run_command(cmd)
+        with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+            task = progress.add_task(f"Combining {len(audio_files)} audio files...", total=None)
+            success, error = run_command(cmd)
+            if success and tmp_dest.exists():
+                progress.update(task, total=1, completed=1)
     else:
         # Same format: try concat demuxer with -c copy first for fast lossless concatenation
         temp_txt_path = get_convergent_tmp_dir() / f"temp_ffmpeg_concat_{uuid.uuid4().hex[:8]}.txt"
@@ -818,18 +830,22 @@ def combine_audios(paths, output_path=None, interactive=True):
             return None
 
         try:
-            cmd = ["ffmpeg", "-f", "concat", "-safe", "0", "-i", str(temp_txt_path), "-c", "copy", "-y", "-loglevel", "error", str(tmp_dest)]
-            success, error = run_command(cmd)
-            if not success:
-                # Fallback to filter_complex concat if demuxer fails
-                input_args = []
-                filter_inputs = []
-                for idx, af in enumerate(audio_files):
-                    input_args.extend(["-i", str(af.resolve())])
-                    filter_inputs.append(f"[{idx}:a]")
-                filter_str = f"{''.join(filter_inputs)}concat=n={len(audio_files)}:v=0:a=1[outa]"
-                cmd_reencode = ["ffmpeg"] + input_args + ["-filter_complex", filter_str, "-map", "[outa]", "-y", "-loglevel", "error", str(tmp_dest)]
-                success, error = run_command(cmd_reencode)
+            with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+                task = progress.add_task(f"Combining {len(audio_files)} audio files...", total=None)
+                cmd = ["ffmpeg", "-f", "concat", "-safe", "0", "-i", str(temp_txt_path), "-c", "copy", "-y", "-loglevel", "error", str(tmp_dest)]
+                success, error = run_command(cmd)
+                if not success:
+                    # Fallback to filter_complex concat if demuxer fails
+                    input_args = []
+                    filter_inputs = []
+                    for idx, af in enumerate(audio_files):
+                        input_args.extend(["-i", str(af.resolve())])
+                        filter_inputs.append(f"[{idx}:a]")
+                    filter_str = f"{''.join(filter_inputs)}concat=n={len(audio_files)}:v=0:a=1[outa]"
+                    cmd_reencode = ["ffmpeg"] + input_args + ["-filter_complex", filter_str, "-map", "[outa]", "-y", "-loglevel", "error", str(tmp_dest)]
+                    success, error = run_command(cmd_reencode)
+                if success and tmp_dest.exists():
+                    progress.update(task, total=1, completed=1)
         finally:
             if temp_txt_path.exists():
                 try:
@@ -934,8 +950,12 @@ def combine_gifs(paths, output_path=None, interactive=True):
         return None
 
     try:
-        cmd = ["ffmpeg", "-f", "concat", "-safe", "0", "-i", str(temp_txt_path), "-y", "-loglevel", "error", str(tmp_dest)]
-        success, error = run_command(cmd)
+        with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+            task = progress.add_task(f"Combining {len(gif_files)} GIFs...", total=None)
+            cmd = ["ffmpeg", "-f", "concat", "-safe", "0", "-i", str(temp_txt_path), "-y", "-loglevel", "error", str(tmp_dest)]
+            success, error = run_command(cmd)
+            if success and tmp_dest.exists():
+                progress.update(task, total=1, completed=1)
     finally:
         if temp_txt_path.exists():
             try:
@@ -1030,16 +1050,25 @@ def combine_office(paths, file_type, output_path=None, interactive=True):
             }, None
 
         indexed_files = list(enumerate(office_files, 1))
-        if len(indexed_files) > 1:
-            workers = get_optimal_workers(len(indexed_files))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                futs = []
+        with create_progress(console_obj=console, enabled=interactive) as progress:
+            conv_task = progress.add_task(f"Preparing {len(indexed_files)} {file_type.upper()} files...", total=len(indexed_files))
+            if len(indexed_files) > 1:
+                workers = get_optimal_workers(len(indexed_files))
+                results_by_pos = {}
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    fut_to_pos = {}
+                    for pos, item in enumerate(indexed_files):
+                        ctx = contextvars.copy_context()
+                        fut_to_pos[executor.submit(ctx.run, _convert_one_office, item)] = pos
+                    for fut in concurrent.futures.as_completed(fut_to_pos):
+                        results_by_pos[fut_to_pos[fut]] = fut.result()
+                        progress.advance(conv_task)
+                conv_results = [results_by_pos[i] for i in range(len(indexed_files))]
+            else:
+                conv_results = []
                 for item in indexed_files:
-                    ctx = contextvars.copy_context()
-                    futs.append(executor.submit(ctx.run, _convert_one_office, item))
-                conv_results = [fut.result() for fut in futs]
-        else:
-            conv_results = [_convert_one_office(item) for item in indexed_files]
+                    conv_results.append(_convert_one_office(item))
+                    progress.advance(conv_task)
 
         for detail, err_info in conv_results:
             if err_info is not None:
@@ -1092,10 +1121,14 @@ def combine_office(paths, file_type, output_path=None, interactive=True):
         tmp_dest = dest_path.parent / f".tmp_{uuid.uuid4().hex[:8]}_{dest_path.name}"
         
         pdf_files = [item["temp_pdf"] for item in pdf_details]
-        success, error = merge_pdfs_fast(pdf_files, tmp_dest)
-        if not (success and tmp_dest.exists()):
-            cmd = ["gs", "-dNOPAUSE", "-sDEVICE=pdfwrite", f"-sOUTPUTFILE={tmp_dest}", "-dBATCH"] + [str(f) for f in pdf_files]
-            success, error = run_command(cmd)
+        with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+            task = progress.add_task(f"Combining {len(pdf_files)} {file_type.upper()} files...", total=None)
+            success, error = merge_pdfs_fast(pdf_files, tmp_dest)
+            if not (success and tmp_dest.exists()):
+                cmd = ["gs", "-dNOPAUSE", "-sDEVICE=pdfwrite", f"-sOUTPUTFILE={tmp_dest}", "-dBATCH"] + [str(f) for f in pdf_files]
+                success, error = run_command(cmd)
+            if success and tmp_dest.exists():
+                progress.update(task, total=1, completed=1)
         if success and tmp_dest.exists():
             try:
                 shutil.move(str(tmp_dest), str(dest_path))
@@ -1211,13 +1244,16 @@ def combine_txt(paths, output_path=None, interactive=True):
     tmp_dest = dest_path.parent / f".tmp_{uuid.uuid4().hex[:8]}_{dest_path.name}"
 
     try:
-        with open(tmp_dest, "w", encoding="utf-8") as outfile:
-            for tf in txt_files:
-                with open(tf, "r", encoding="utf-8", errors="ignore") as infile:
-                    content = infile.read()
-                    outfile.write(content)
-                    if content and not content.endswith("\n"):
-                        outfile.write("\n")
+        with create_progress(console_obj=console, enabled=interactive) as progress:
+            task = progress.add_task(f"Combining {len(txt_files)} TXT files...", total=len(txt_files))
+            with open(tmp_dest, "w", encoding="utf-8") as outfile:
+                for tf in txt_files:
+                    with open(tf, "r", encoding="utf-8", errors="ignore") as infile:
+                        content = infile.read()
+                        outfile.write(content)
+                        if content and not content.endswith("\n"):
+                            outfile.write("\n")
+                    progress.advance(task)
         shutil.move(str(tmp_dest), str(dest_path))
         if interactive:
             console.print(f"[bold green]Successfully combined into {dest_path.name}[/bold green]")

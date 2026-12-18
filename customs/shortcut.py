@@ -2,7 +2,7 @@ import json
 import os
 import time
 from pathlib import Path
-from customs.console import get_choice, prompt_destination
+from customs.console import get_choice, prompt_destination, prompt_new_password, create_progress
 from customs.file_process import is_ignored_system_file
 
 SHORTCUTS_FILE = Path.home() / ".convergent_shortcuts.json"
@@ -342,7 +342,7 @@ def _build_shortcut_data(entry, target_fmt=None, fixed_path="", bitrate="ask", s
         sc_data["model"] = model or "base"
     return sc_data
 
-def add_shortcut(shortcuts, conv, console, get_char, get_input, flush_stdin, clean_paths):
+def add_shortcut(shortcuts, conv, console, get_char, get_input, flush_stdin, clean_paths, get_password_func=None):
     while True:
         console.print()
         console.print("\n\n[bold yellow]Add New Shortcut[/bold yellow]")
@@ -446,7 +446,7 @@ def add_shortcut(shortcuts, conv, console, get_char, get_input, flush_stdin, cle
                 console.print(f"\n[bold yellow]Add password protection? (y/n):[/bold yellow]", end=" ")
                 pwd_yn = get_char("")
                 if pwd_yn.lower() == 'y':
-                    password = get_input("\nEnter password: ")
+                    password = prompt_new_password(console, get_password_func)
 
             output_name = get_input(f"\nEnter default archive name (blank for compressed.{target_fmt.lower()}): ").strip()
 
@@ -1123,7 +1123,11 @@ def _run_compress_shortcut(conv, sc, paths, console, get_char, get_input, prompt
     password = sc.get("password")
     output_name = sc.get("output_name") or f"compressed.{target_fmt.lower()}"
     dest_dir = prompt_destination(console, get_input, flush_stdin, clean_paths) if interactive else None
-    success, error, out_path = conv.compress(paths, output_name, target_fmt, password, output_dir=dest_dir, interactive=interactive)
+    with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+        task = progress.add_task(f"Compressing → {target_fmt}...", total=None)
+        success, error, out_path = conv.compress(paths, output_name, target_fmt, password, output_dir=dest_dir, interactive=interactive)
+        if success:
+            progress.update(task, total=1, completed=1)
     if success:
         console.print(f"\n[bold green]Successfully compressed into {output_name}[/bold green]")
         if interactive and prompt_move_files:
@@ -1144,14 +1148,24 @@ def _run_decompress_shortcut(conv, sc, paths, console, get_char, get_input, prom
         out_dir = prompt_destination(console, get_input, flush_stdin, clean_paths)
 
     decompressed_dirs = []
-    for path in paths:
-        success, error, actual_out_dir = conv.decompress(path, out_dir, interactive=interactive)
-        if success:
-            console.print(f"\n[bold green]Successfully decompressed {Path(path).name}.[/bold green]")
-            decompressed_dirs.append(actual_out_dir)
-        else:
-            console.print(f"\n[bold red]FAILED to decompress {Path(path).name}:[/bold red]")
-            console.print(f"   [dim]{error.strip()}[/dim]")
+    use_multi = len(paths) > 1
+    with create_progress(console_obj=console, enabled=interactive, show_remaining=use_multi) as progress:
+        task = progress.add_task(
+            "Decompressing..." if use_multi else (f"Decompressing {Path(paths[0]).name}..." if paths else "Decompressing..."),
+            total=len(paths) if use_multi else None,
+        )
+        for path in paths:
+            success, error, actual_out_dir = conv.decompress(path, out_dir, interactive=interactive)
+            if use_multi:
+                progress.advance(task)
+            elif success:
+                progress.update(task, total=1, completed=1)
+            if success:
+                progress.console.print(f"\n[bold green]Successfully decompressed {Path(path).name}.[/bold green]")
+                decompressed_dirs.append(actual_out_dir)
+            else:
+                progress.console.print(f"\n[bold red]FAILED to decompress {Path(path).name}:[/bold red]")
+                progress.console.print(f"   [dim]{error.strip()}[/dim]")
 
     if decompressed_dirs:
         if interactive and prompt_move_files:

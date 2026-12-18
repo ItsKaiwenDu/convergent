@@ -40,9 +40,10 @@ from customs.check_deps import ensure_dependencies, MissingDependencyError
 from customs.run_command import run_command
 from customs.hwaccel import get_optimal_workers
 from customs.console import (
-    console, set_stderr_mode, get_input, get_char, get_choice,
-    prompt_fps, prompt_bitrate, prompt_strip_metadata,
-    clean_paths, flush_stdin, prompt_paths as _console_prompt_paths, prompt_destination
+    console, set_stderr_mode, get_input, get_password, get_char, get_choice,
+    prompt_fps, prompt_bitrate, prompt_strip_metadata, prompt_new_password,
+    clean_paths, flush_stdin, prompt_paths as _console_prompt_paths, prompt_destination,
+    create_progress,
 )
 
 _LAZY_MODULES = frozenset({
@@ -484,7 +485,7 @@ def handle_resize(conv, paths, console, get_char, get_input):
     from modules import resize
     return resize.resize_media(paths, conv, console, get_char, get_input)
 
-def handle_compress(conv, paths, console, get_char, get_input, time):
+def handle_compress(conv, paths, console, get_char, get_input, time, get_password_func=None):
     total_files = 0
     for p in paths:
         path_obj = Path(os.path.expanduser(p))
@@ -538,15 +539,20 @@ def handle_compress(conv, paths, console, get_char, get_input, time):
         console.print(f"\n[bold yellow]Add password protection? (y/n):[/bold yellow]", end=" ")
         pwd_yn = get_char("")
         if pwd_yn.lower() == 'y':
-            password = get_input("\nEnter password: ")
+            password = prompt_new_password(console, get_password_func)
     
     output_name = get_input(f"\nEnter name for archive (default: compressed.{target_fmt.lower()}): ")
     if not output_name:
         output_name = f"compressed.{target_fmt.lower()}"
 
     dest_dir = prompt_destination(console, get_input, flush_stdin, clean_paths)
-        
-    success, error, out_path = conv.compress(paths, output_name, target_fmt, password, output_dir=dest_dir)
+
+    console.print()
+    with create_progress(console_obj=console, show_remaining=False) as progress:
+        task = progress.add_task(f"Compressing → {target_fmt}...", total=None)
+        success, error, out_path = conv.compress(paths, output_name, target_fmt, password, output_dir=dest_dir)
+        if success:
+            progress.update(task, total=1, completed=1)
     if success:
         console.print(f"\n[bold green]Successfully compressed into {output_name}[/bold green]")
         prompt_move_files(console, get_char, get_input, [out_path], original_files=paths)
@@ -572,7 +578,7 @@ def _is_password_decompress_error(path, error: str) -> bool:
     )
 
 
-def handle_decompress(conv, paths, console, get_char, get_input, flush_stdin, clean_paths):
+def handle_decompress(conv, paths, console, get_char, get_input, flush_stdin, clean_paths, get_password_func=None):
     out_dir = prompt_destination(console, get_input, flush_stdin, clean_paths)
         
     num_archives = len(paths)
@@ -603,21 +609,43 @@ def handle_decompress(conv, paths, console, get_char, get_input, flush_stdin, cl
                 ctx.run(CURRENT_CHILD_THREADS.set, child_threads)
             return ctx.run(conv.decompress, p, out_dir)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            initial_results = list(executor.map(_decomp_worker, paths))
+        console.print()
+        results_by_idx = {}
+        with create_progress(console_obj=console) as progress:
+            task = progress.add_task("Decompressing...", total=len(paths))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                fut_to_idx = {executor.submit(_decomp_worker, p): idx for idx, p in enumerate(paths)}
+                for fut in concurrent.futures.as_completed(fut_to_idx):
+                    idx = fut_to_idx[fut]
+                    results_by_idx[idx] = fut.result()
+                    progress.advance(task)
+        initial_results = [results_by_idx[i] for i in range(len(paths))]
     else:
-        initial_results = [conv.decompress(p, out_dir) for p in paths]
+        console.print()
+        initial_results = []
+        for p in paths:
+            with create_progress(console_obj=console, show_remaining=False) as progress:
+                task = progress.add_task(f"Decompressing {Path(p).name}...", total=None)
+                res = conv.decompress(p, out_dir)
+                if res[0]:
+                    progress.update(task, total=1, completed=1)
+                initial_results.append(res)
 
     for path, (success, error, actual_out_dir) in zip(paths, initial_results):
         if not success and _is_password_decompress_error(path, error):
+            gp = get_password_func if get_password_func is not None else (lambda p: get_password(p, console_obj=console))
             for attempt in range(3):
                 prompt_prefix = "Wrong password. " if attempt > 0 else ""
-                pwd = get_input(
+                pwd = gp(
                     f"\n{prompt_prefix}Enter password for {Path(path).name} (leave blank to skip): "
                 )
                 if not pwd:
                     break
-                success, error, actual_out_dir = conv.decompress(path, out_dir, password=pwd)
+                with create_progress(console_obj=console, show_remaining=False) as progress:
+                    task = progress.add_task(f"Decompressing {Path(path).name}...", total=None)
+                    success, error, actual_out_dir = conv.decompress(path, out_dir, password=pwd)
+                    if success:
+                        progress.update(task, total=1, completed=1)
                 if success or not _is_password_decompress_error(path, error):
                     break
 

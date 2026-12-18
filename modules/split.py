@@ -9,7 +9,7 @@ import concurrent.futures
 from pathlib import Path
 import contextvars
 from typing import List, Dict, Any, Optional
-from customs.console import console, get_input, get_char
+from customs.console import console, get_input, get_char, create_progress
 from customs.run_command import (
     CURRENT_CHILD_THREADS,
     apply_ffmpeg_thread_limit,
@@ -94,7 +94,11 @@ def _run_split_tasks_parallel(
     if len(tasks) == 1:
         part_idx, label, run_fn, out_file = tasks[0]
         if not is_current_request_cancelled():
-            success, err = run_fn()
+            with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+                task = progress.add_task(f"Splitting {label}...", total=None)
+                success, err = run_fn()
+                if success and out_file.exists():
+                    progress.update(task, total=1, completed=1)
             if success and out_file.exists():
                 record_split_generated_file(out_file)
                 if interactive:
@@ -122,26 +126,29 @@ def _run_split_tasks_parallel(
         return ok, err, False
 
     results_by_pos: Dict[int, Any] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        future_to_pos = {}
-        for pos, (_part_idx, _label, run_fn, _out_file) in enumerate(tasks):
-            if is_current_request_cancelled():
-                break
-            ctx = contextvars.copy_context()
-            if effective_cap is not None:
-                ctx.run(CURRENT_CHILD_THREADS.set, effective_cap)
-            fut = executor.submit(ctx.run, _run_one, run_fn)
-            future_to_pos[fut] = pos
+    with create_progress(console_obj=console, enabled=interactive) as progress:
+        prog_task = progress.add_task("Splitting...", total=len(tasks))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_pos = {}
+            for pos, (_part_idx, _label, run_fn, _out_file) in enumerate(tasks):
+                if is_current_request_cancelled():
+                    break
+                ctx = contextvars.copy_context()
+                if effective_cap is not None:
+                    ctx.run(CURRENT_CHILD_THREADS.set, effective_cap)
+                fut = executor.submit(ctx.run, _run_one, run_fn)
+                future_to_pos[fut] = pos
 
-        for fut in concurrent.futures.as_completed(future_to_pos):
-            pos = future_to_pos[fut]
-            try:
-                results_by_pos[pos] = fut.result()
-            except Exception as exc:
-                results_by_pos[pos] = (False, str(exc), False)
-            if is_current_request_cancelled():
-                for rem in future_to_pos:
-                    rem.cancel()
+            for fut in concurrent.futures.as_completed(future_to_pos):
+                pos = future_to_pos[fut]
+                try:
+                    results_by_pos[pos] = fut.result()
+                except Exception as exc:
+                    results_by_pos[pos] = (False, str(exc), False)
+                progress.advance(prog_task)
+                if is_current_request_cancelled():
+                    for rem in future_to_pos:
+                        rem.cancel()
 
     for pos, (part_idx, label, _run_fn, out_file) in enumerate(tasks):
         if pos not in results_by_pos:
@@ -309,18 +316,22 @@ def split_pdf(
             console.print(f"[bold cyan]Splitting into {total_pages} individual pages...[/bold cyan]")
         with tempfile.TemporaryDirectory() as staging_dir_str:
             staging_dir = Path(staging_dir_str)
-            success, staged_files, error = split_pdf_pages_fast(path_obj, staging_dir)
-            if is_current_request_cancelled():
-                return None
-            if not (success and staged_files):
-                output_pattern = staging_dir / "page_%03d.pdf"
-                cmd = ["gs", "-sDEVICE=pdfwrite", "-o", str(output_pattern), str(path_obj)]
-                success, error = run_command(cmd)
-                if success:
-                    staged_files = sorted(staging_dir.glob("page_*.pdf"))
-                    if not staged_files:
-                        success = False
-                        error = error or "Ghostscript generated no split pages."
+            with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+                prog_task = progress.add_task(f"Splitting {total_pages} pages...", total=None)
+                success, staged_files, error = split_pdf_pages_fast(path_obj, staging_dir)
+                if is_current_request_cancelled():
+                    return None
+                if not (success and staged_files):
+                    output_pattern = staging_dir / "page_%03d.pdf"
+                    cmd = ["gs", "-sDEVICE=pdfwrite", "-o", str(output_pattern), str(path_obj)]
+                    success, error = run_command(cmd)
+                    if success:
+                        staged_files = sorted(staging_dir.glob("page_*.pdf"))
+                        if not staged_files:
+                            success = False
+                            error = error or "Ghostscript generated no split pages."
+                if success and staged_files:
+                    progress.update(prog_task, total=1, completed=1)
             if success and staged_files:
                 for sf in staged_files:
                     target_f = out_directory / sf.name
@@ -491,7 +502,11 @@ def _run_ffmpeg_segment_split(
                 str(output_pattern),
             ]
 
-        success, error = run_command(cmd)
+        with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+            prog_task = progress.add_task(f"Splitting {path_obj.name}...", total=None)
+            success, error = run_command(cmd)
+            if success:
+                progress.update(prog_task, total=1, completed=1)
         if is_current_request_cancelled():
             return None
 
@@ -992,7 +1007,11 @@ def split_gif(
             console.print(f"[bold cyan]Extracting frames to {fmt.upper()}...[/bold cyan]")
         out_pattern = out_directory / f"frame_%03d.{fmt}"
         cmd = ["ffmpeg", "-i", str(path_obj), "-y", "-loglevel", "error", str(out_pattern)]
-        success, error = run_command(cmd)
+        with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+            prog_task = progress.add_task(f"Extracting frames → {fmt.upper()}...", total=None)
+            success, error = run_command(cmd)
+            if success:
+                progress.update(prog_task, total=1, completed=1)
         if success:
             for frame_f in sorted(out_directory.glob(f"frame_*.{fmt}")):
                 record_split_generated_file(frame_f)
@@ -1165,9 +1184,11 @@ def split_office(
     temp_pdf = tmp_dir / f"split_{unique_id}.pdf"
     
     try:
-        if interactive:
-            console.print(f"[dim]Converting {path_obj.name} to temporary PDF for splitting...[/dim]")
-        success, err = convert_office(temp_office, "PDF")
+        with create_progress(console_obj=console, enabled=interactive, show_remaining=False) as progress:
+            prog_task = progress.add_task(f"Converting {path_obj.name} → PDF...", total=None)
+            success, err = convert_office(temp_office, "PDF")
+            if success:
+                progress.update(prog_task, total=1, completed=1)
         if not success:
             if interactive:
                 console.print(f"[bold red]Failed to convert to PDF: {err}[/bold red]")

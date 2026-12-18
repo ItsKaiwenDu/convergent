@@ -950,5 +950,313 @@ class TestShortcutsAndPrompts(unittest.TestCase):
         self.assertEqual(shortcuts["C"]["combine_type"], "pdf")
 
 
+class TestPasswordPromptAndMasking(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = Path(tempfile.mkdtemp(prefix="convergent_pwd_test_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_get_password_masks_tty_input_and_handles_editing(self):
+        from customs import console as console_mod
+        from rich.console import Console
+
+        # Simulate: "ab" + backspace + "c d" + enter -> "ac d"
+        keystrokes = iter(["a", "b", "\x7f", "c", " ", "d", "\r"])
+        fake_stdin = MagicMock()
+        fake_stdin.isatty.return_value = True
+        fake_stdin.fileno.return_value = 0
+        fake_stdin.read.side_effect = lambda n=1: next(keystrokes, "")
+
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=False)
+
+        with patch.object(console_mod.sys, "stdin", fake_stdin), \
+             patch.object(console_mod, "HAS_TERMIOS", True), \
+             patch.object(console_mod, "termios") as mock_termios, \
+             patch.object(console_mod, "tty") as mock_tty:
+            mock_termios.tcgetattr.return_value = ["orig"]
+            pwd = console_mod.get_password("Create Password: ", console_obj=test_console)
+
+        self.assertEqual(pwd, "ac d")
+        rendered = out_io.getvalue()
+        self.assertIn("Create Password: ", rendered)
+        # Plaintext characters must never be echoed
+        self.assertNotIn("ac d", rendered)
+        self.assertNotIn("ab", rendered)
+        # Mask asterisks and backspace erase sequence are written
+        self.assertIn("*", rendered)
+        self.assertIn("\b \b", rendered)
+        mock_tty.setraw.assert_called_once_with(0)
+        mock_termios.tcsetattr.assert_called_once()
+
+    def test_get_password_ctrl_u_clears_and_ctrl_c_interrupts(self):
+        from customs import console as console_mod
+        from rich.console import Console
+
+        # Ctrl+U clears "old", then types "new" + Enter
+        keystrokes = iter(["o", "l", "d", "\x15", "n", "e", "w", "\n"])
+        fake_stdin = MagicMock()
+        fake_stdin.isatty.return_value = True
+        fake_stdin.fileno.return_value = 0
+        fake_stdin.read.side_effect = lambda n=1: next(keystrokes, "")
+
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=False)
+
+        with patch.object(console_mod.sys, "stdin", fake_stdin), \
+             patch.object(console_mod, "HAS_TERMIOS", True), \
+             patch.object(console_mod, "termios") as mock_termios, \
+             patch.object(console_mod, "tty"):
+            mock_termios.tcgetattr.return_value = ["orig"]
+            pwd = console_mod.get_password("Create Password: ", console_obj=test_console)
+
+        self.assertEqual(pwd, "new")
+        self.assertNotIn("old", out_io.getvalue())
+        self.assertNotIn("new", out_io.getvalue())
+
+        # Ctrl+C raises KeyboardInterrupt and restores terminal
+        fake_stdin2 = MagicMock()
+        fake_stdin2.isatty.return_value = True
+        fake_stdin2.fileno.return_value = 0
+        fake_stdin2.read.side_effect = lambda n=1: "\x03"
+
+        with patch.object(console_mod.sys, "stdin", fake_stdin2), \
+             patch.object(console_mod, "HAS_TERMIOS", True), \
+             patch.object(console_mod, "termios") as mock_termios2, \
+             patch.object(console_mod, "tty"):
+            mock_termios2.tcgetattr.return_value = ["orig"]
+            with self.assertRaises(KeyboardInterrupt):
+                console_mod.get_password("Create Password: ", console_obj=test_console)
+            mock_termios2.tcsetattr.assert_called_once()
+
+    def test_get_password_non_tty_preserves_spaces_without_echo(self):
+        from customs import console as console_mod
+        from rich.console import Console
+
+        fake_stdin = StringIO("  my secret  \n")
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=False)
+
+        with patch.object(console_mod.sys, "stdin", fake_stdin):
+            pwd = console_mod.get_password("Create Password: ", console_obj=test_console)
+
+        self.assertEqual(pwd, "  my secret  ")
+        self.assertNotIn("my secret", out_io.getvalue())
+
+    def test_prompt_new_password_confirms_and_retries_on_mismatch(self):
+        from customs import console as console_mod
+        from rich.console import Console
+
+        prompts_seen = []
+        answers = iter(["secret1", "secret2", "final_pw", "final_pw"])
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=False)
+
+        def fake_gp(p):
+            prompts_seen.append(p)
+            return next(answers)
+
+        res = console_mod.prompt_new_password(test_console, fake_gp)
+        self.assertEqual(res, "final_pw")
+        self.assertEqual(
+            prompts_seen,
+            ["\nCreate Password: ", "Confirm Password: ", "\nCreate Password: ", "Confirm Password: "],
+        )
+        self.assertIn("Passwords do not match", out_io.getvalue())
+
+    def test_prompt_new_password_blank_cancels(self):
+        from customs import console as console_mod
+        from rich.console import Console
+
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=False)
+        res = console_mod.prompt_new_password(test_console, lambda p: "")
+        self.assertIsNone(res)
+        self.assertIn("No password set", out_io.getvalue())
+
+    @unittest.skipUnless(bool(shutil.which("zip") and shutil.which("unzip")), "zip/unzip required")
+    def test_handle_compress_uses_password_confirmation_and_encrypts(self):
+        from rich.console import Console
+        from modules import decompress
+
+        src = self.test_dir / "note.txt"
+        src.write_text("top secret", encoding="utf-8")
+        dest = self.test_dir / "out"
+        dest.mkdir()
+
+        conv = Converter()
+        chars = iter(["6", "y"])  # 6 = ZIP, y = add password
+        inputs = iter(["vault", str(dest)])
+        pwds = iter(["first", "mismatch", "my_pass!", "my_pass!"])
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=False)
+
+        with patch("convergent.ensure_dependencies", return_value=True), \
+             patch("convergent.prompt_move_files"), \
+             patch("convergent.flush_stdin"):
+            ok = convergent.handle_compress(
+                conv,
+                [str(src)],
+                test_console,
+                get_char=lambda p="": next(chars),
+                get_input=lambda p="": next(inputs),
+                time=MagicMock(),
+                get_password_func=lambda p="": next(pwds),
+            )
+
+        self.assertTrue(ok)
+        self.assertIn("Passwords do not match", out_io.getvalue())
+        self.assertNotIn("my_pass!", out_io.getvalue())
+
+        archive = dest / "vault.zip"
+        self.assertTrue(archive.exists())
+        ok_wrong, _, _ = decompress.decompress(str(archive), output_dir=str(self.test_dir / "bad"), password="wrong")
+        self.assertFalse(ok_wrong)
+        ok_good, err_good, _ = decompress.decompress(str(archive), output_dir=str(self.test_dir / "good"), password="my_pass!")
+        self.assertTrue(ok_good, err_good)
+        self.assertEqual((self.test_dir / "good" / "note.txt").read_text(encoding="utf-8"), "top secret")
+
+    def test_add_compress_shortcut_uses_password_confirmation(self):
+        conv = Converter()
+        shortcuts = {}
+        # "7" = Compress, "6" = ZIP, "y" = add password, "n" = no fixed path, "" = press any key
+        chars = iter(["7", "6", "y", "n", ""])
+        # archive name, shortcut key, shortcut title
+        inputs = iter(["secure.zip", "Z", "Secure Zip"])
+        pwds = iter(["pw1", "pw2", "matched_pw", "matched_pw"])
+
+        with patch("customs.shortcut.save_shortcuts"):
+            shortcut.add_shortcut(
+                shortcuts,
+                conv,
+                MagicMock(),
+                lambda prompt="": next(chars),
+                lambda prompt="": next(inputs),
+                lambda: None,
+                lambda p: [p],
+                get_password_func=lambda prompt="": next(pwds),
+            )
+
+        self.assertIn("Z", shortcuts)
+        self.assertEqual(shortcuts["Z"]["operation"], "compress")
+        self.assertEqual(shortcuts["Z"]["password"], "matched_pw")
+
+
+class TestProgressBars(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = Path(tempfile.mkdtemp(prefix="convergent_prog_test_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    @unittest.skipUnless(bool(shutil.which("zip") and shutil.which("unzip")), "zip/unzip required")
+    def test_compress_and_decompress_render_progress_bars(self):
+        from rich.console import Console
+        from customs import console as console_mod
+
+        src = self.test_dir / "hello.txt"
+        src.write_text("progress test payload", encoding="utf-8")
+        dest = self.test_dir / "out"
+        dest.mkdir()
+
+        conv = Converter()
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=True, width=100)
+
+        chars = iter(["6", "n"])
+        inputs = iter(["prog_arch", str(dest)])
+        with patch("convergent.ensure_dependencies", return_value=True), \
+             patch("convergent.prompt_move_files"), \
+             patch("convergent.flush_stdin"):
+            ok = convergent.handle_compress(
+                conv,
+                [str(src)],
+                test_console,
+                get_char=lambda p="": next(chars),
+                get_input=lambda p="": next(inputs),
+                time=MagicMock(),
+            )
+        self.assertTrue(ok)
+        comp_out = out_io.getvalue()
+        self.assertIn("Compressing", comp_out)
+        self.assertIn("100%", comp_out)
+
+        decomp_io = StringIO()
+        decomp_console = Console(file=decomp_io, force_terminal=True, width=100)
+        decomp_dest = self.test_dir / "decomp"
+        with patch("convergent.ensure_dependencies", return_value=True), \
+             patch("convergent.prompt_move_files"):
+            ok_d = convergent.handle_decompress(
+                conv,
+                [str(dest / "prog_arch.zip")],
+                decomp_console,
+                get_char=lambda p="": "\n",
+                get_input=lambda p="": str(decomp_dest),
+                flush_stdin=lambda: None,
+                clean_paths=console_mod.clean_paths,
+            )
+        self.assertTrue(ok_d)
+        decomp_out = decomp_io.getvalue()
+        self.assertIn("Decompressing", decomp_out)
+        self.assertIn("100%", decomp_out)
+
+    def test_combine_and_split_render_progress_bars(self):
+        from rich.console import Console
+        from modules import combine, split
+
+        t1 = self.test_dir / "a.txt"
+        t2 = self.test_dir / "b.txt"
+        t1.write_text("one\n", encoding="utf-8")
+        t2.write_text("two\n", encoding="utf-8")
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=True, width=100)
+        inputs = iter(["c", "merged.txt", str(self.test_dir)])
+        with patch("modules.combine.console", test_console), \
+             patch("modules.combine.get_input", side_effect=lambda p="": next(inputs)), \
+             patch("modules.combine.flush_stdin"):
+            merged = combine.combine_txt([str(t1), str(t2)], interactive=True)
+        self.assertIsNotNone(merged)
+        self.assertIn("Combining 2 TXT files...", out_io.getvalue())
+        self.assertIn("100%", out_io.getvalue())
+
+        split_io = StringIO()
+        split_console = Console(file=split_io, force_terminal=True, width=100)
+        p1 = self.test_dir / "part1.txt"
+        p2 = self.test_dir / "part2.txt"
+        def _make_file(path):
+            path.write_text("x", encoding="utf-8")
+            return True, ""
+        tasks = [
+            (1, "Part 1", lambda: _make_file(p1), p1),
+            (2, "Part 2", lambda: _make_file(p2), p2),
+        ]
+        with patch("modules.split.console", split_console):
+            ok = split._run_split_tasks_parallel(tasks, interactive=True)
+        self.assertTrue(ok)
+        self.assertIn("Splitting...", split_io.getvalue())
+        self.assertIn("100%", split_io.getvalue())
+
+    def test_create_progress_disables_in_headless_or_mcp_mode(self):
+        import os
+        from rich.console import Console
+        from customs import console as console_mod
+        from customs.run_command import CURRENT_REQUEST_ID
+
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=True, width=100)
+
+        with patch.dict(os.environ, {"CONVERGENT_HEADLESS": "1"}):
+            with console_mod.create_progress(console_obj=test_console) as progress:
+                self.assertIsInstance(progress, console_mod._NoOpProgress)
+
+        tok = CURRENT_REQUEST_ID.set("mcp-req-1")
+        try:
+            with console_mod.create_progress(console_obj=test_console) as progress:
+                self.assertIsInstance(progress, console_mod._NoOpProgress)
+        finally:
+            CURRENT_REQUEST_ID.reset(tok)
+
+
 if __name__ == "__main__":
     unittest.main()

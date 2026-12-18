@@ -845,7 +845,8 @@ class TestCompressAndDecompress(unittest.TestCase):
         self.assertTrue(ok, err)
 
         dest = self.dir_path / "cli_dec_out"
-        inputs = iter([str(dest), "wrong_pw", "-cli_pw"])
+        inputs = iter([str(dest)])
+        pw_inputs = iter(["wrong_pw", "-cli_pw"])
         out_io = StringIO()
         test_console = Console(file=out_io, force_terminal=False)
         conv = Converter()
@@ -860,6 +861,7 @@ class TestCompressAndDecompress(unittest.TestCase):
                 get_input=lambda p="": next(inputs),
                 flush_stdin=lambda: None,
                 clean_paths=lambda raw: [raw] if raw else [],
+                get_password_func=lambda p="": next(pw_inputs),
             )
 
         self.assertTrue(res)

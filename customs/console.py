@@ -1,6 +1,8 @@
 import sys
 import os
 import shlex
+import select
+from contextlib import contextmanager
 from pathlib import Path
 
 try:
@@ -32,9 +34,75 @@ class MockConsole:
 
 try:
     from rich.console import Console
+    from rich.progress import (
+        Progress,
+        SpinnerColumn,
+        TextColumn,
+        BarColumn,
+        TaskProgressColumn,
+        TimeElapsedColumn,
+        TimeRemainingColumn,
+    )
+    HAS_RICH = True
     console = Console(highlight=False)
 except ImportError:
+    Console = None
+    Progress = None
+    HAS_RICH = False
     console = MockConsole()
+
+
+class _NoOpProgress:
+    """Fallback progress interface when Rich is unavailable or output is non-interactive/headless."""
+    def __init__(self, console_obj):
+        self.console = console_obj
+
+    def add_task(self, description, total=None, **kwargs):
+        return 0
+
+    def update(self, task_id, **kwargs):
+        pass
+
+    def advance(self, task_id, advance=1):
+        pass
+
+
+@contextmanager
+def create_progress(console_obj=None, enabled=True, show_remaining=True):
+    """Context manager yielding a Rich Progress bar or a no-op stub.
+
+    Automatically disables the live progress bar in headless/MCP contexts or when
+    `console_obj` is not a real Rich Console (e.g., MockConsole or MagicMock in tests).
+    """
+    con = console_obj if console_obj is not None else console
+    if not enabled or not HAS_RICH or Console is None or not isinstance(con, Console):
+        yield _NoOpProgress(con)
+        return
+
+    if os.environ.get("CONVERGENT_HEADLESS") == "1":
+        yield _NoOpProgress(con)
+        return
+
+    try:
+        from customs.run_command import CURRENT_REQUEST_ID
+        if CURRENT_REQUEST_ID.get() is not None:
+            yield _NoOpProgress(con)
+            return
+    except Exception:
+        pass
+
+    columns = [
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        TimeElapsedColumn(),
+    ]
+    if show_remaining:
+        columns.append(TimeRemainingColumn())
+
+    with Progress(*columns, console=con) as progress:
+        yield progress
 
 def set_stderr_mode(enabled=True):
     global console
@@ -59,6 +127,125 @@ def get_input(prompt):
             return console.input(prompt).strip()
     except EOFError:
         return ""
+
+def get_password(prompt="", mask="*", console_obj=None):
+    """Read a password without echoing plaintext, displaying mask characters instead.
+
+    Reads directly from stdin in raw terminal mode (bypassing readline and shell
+    history) so the plaintext password never appears on screen or in Terminal history.
+    """
+    con = console_obj or console
+    out_file = getattr(con, "file", sys.stdout)
+    if prompt:
+        con.print(prompt, end="")
+        try:
+            out_file.flush()
+        except Exception:
+            pass
+
+    if not sys.stdin.isatty():
+        line = sys.stdin.readline()
+        if not line:
+            return ""
+        return line.rstrip("\r\n")
+
+    if not HAS_TERMIOS:
+        try:
+            import msvcrt
+            chars = []
+            while True:
+                ch = msvcrt.getwch()
+                if ch in ("\r", "\n"):
+                    out_file.write("\n")
+                    out_file.flush()
+                    return "".join(chars)
+                if ch == "\x03":
+                    raise KeyboardInterrupt
+                if ch in ("\x08", "\x7f"):
+                    if chars:
+                        chars.pop()
+                        if mask:
+                            out_file.write("\b \b")
+                            out_file.flush()
+                elif ch in ("\x00", "\xe0"):
+                    msvcrt.getwch()
+                elif ord(ch) >= 32:
+                    chars.append(ch)
+                    if mask:
+                        out_file.write(mask)
+                        out_file.flush()
+        except ImportError:
+            import getpass
+            return getpass.getpass("")
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    chars = []
+    try:
+        tty.setraw(fd)
+        while True:
+            ch = sys.stdin.read(1)
+            if not ch:
+                break
+            if ch in ("\r", "\n"):
+                break
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            if ch == "\x04":
+                break
+            if ch in ("\x7f", "\x08"):
+                if chars:
+                    chars.pop()
+                    if mask:
+                        out_file.write("\b \b")
+                        out_file.flush()
+            elif ch == "\x15":
+                if chars:
+                    if mask:
+                        out_file.write("\b \b" * len(chars))
+                        out_file.flush()
+                    chars.clear()
+            elif ch == "\x1b":
+                # Drain escape sequences (arrow keys, bracketed paste markers, etc.)
+                try:
+                    if select.select([fd], [], [], 0.01)[0]:
+                        nxt = sys.stdin.read(1)
+                        if nxt in ("[", "O"):
+                            while select.select([fd], [], [], 0.01)[0]:
+                                seq_ch = sys.stdin.read(1)
+                                if not seq_ch or 0x40 <= ord(seq_ch) <= 0x7E:
+                                    break
+                except Exception:
+                    pass
+            elif ord(ch) >= 32:
+                chars.append(ch)
+                if mask:
+                    out_file.write(mask)
+                    out_file.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+    try:
+        out_file.write("\n")
+        out_file.flush()
+    except Exception:
+        pass
+    return "".join(chars)
+
+def prompt_new_password(console_obj=None, get_password_func=None):
+    """Prompt user to create and confirm a password with masked input."""
+    con = console_obj or console
+    gp = get_password_func if get_password_func is not None else (lambda p: get_password(p, console_obj=con))
+
+    while True:
+        pwd = gp("\nCreate Password: ")
+        if not pwd:
+            con.print("[dim]No password set.[/dim]")
+            return None
+        confirm = gp("Confirm Password: ")
+        if pwd == confirm:
+            return pwd
+        con.print("[bold red]Passwords do not match. Please try again.[/bold red]")
 
 def get_char(prompt):
     console.print(prompt, end="")
