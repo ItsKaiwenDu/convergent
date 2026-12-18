@@ -14,7 +14,14 @@ import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Tuple, Optional, List, Dict
-from customs.run_command import run_command, is_current_request_cancelled, get_last_command_stderr
+from customs.run_command import (
+    CURRENT_CHILD_THREADS,
+    apply_ffmpeg_thread_limit,
+    get_last_command_stderr,
+    is_current_request_cancelled,
+    run_command,
+    which_cached,
+)
 
 # Local model cache directory
 MODELS_DIR = Path.home() / ".cache" / "convergent" / "models"
@@ -118,7 +125,7 @@ def find_whisper_binary() -> Optional[str]:
         "whisper",
     ]
     for cand in candidates:
-        found = shutil.which(cand)
+        found = which_cached(cand, shutil.which)
         if found:
             return found
 
@@ -181,7 +188,7 @@ def get_model_path(model_name: str = "base", auto_download: bool = True) -> Path
     temp_dest = model_path.with_suffix(".tmp")
     try:
         download_success = False
-        if shutil.which("curl"):
+        if which_cached("curl", shutil.which):
             cmd = ["curl", "-L", "-f", "--progress-bar", "-o", str(temp_dest), url]
             res = subprocess.run(cmd)
             if res.returncode == 0 and temp_dest.exists() and temp_dest.stat().st_size > 1024 * 1024:
@@ -232,13 +239,13 @@ def extract_audio_for_stt(source: Path) -> Path:
     for Whisper speech recognition using FFmpeg.
     Returns temporary Path (caller must remove).
     """
-    if not shutil.which("ffmpeg"):
+    if not which_cached("ffmpeg", shutil.which):
         raise RuntimeError("FFmpeg is required for audio extraction. Install via: brew install ffmpeg")
 
     fd, tmp_wav_path = tempfile.mkstemp(suffix="_convergent_stt_16k.wav")
     os.close(fd)
     temp_wav = Path(tmp_wav_path)
-    cmd = [
+    cmd = apply_ffmpeg_thread_limit([
         "ffmpeg",
         "-i", str(source),
         "-vn",
@@ -248,7 +255,7 @@ def extract_audio_for_stt(source: Path) -> Path:
         "-y",
         "-loglevel", "error",
         str(temp_wav)
-    ]
+    ])
     success, err = run_command(cmd)
     if not success or not temp_wav.exists():
         if temp_wav.exists():
@@ -325,6 +332,10 @@ def convert_audio_to_text(
 
         if language and language.lower() not in ("auto", "none"):
             cmd.extend(["-l", language.lower()])
+
+        child_threads = CURRENT_CHILD_THREADS.get()
+        if child_threads is not None and "-t" not in cmd and "--threads" not in cmd:
+            cmd.extend(["-t", str(child_threads)])
 
         success, err_msg = run_command(cmd)
         if (

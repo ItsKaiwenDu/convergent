@@ -10,12 +10,23 @@ import shutil
 import concurrent.futures
 import multiprocessing
 import contextvars
+import threading
 from pathlib import Path
 from dataclasses import dataclass
 from typing import List
-from customs.run_command import send_to_trash, is_current_request_cancelled
+from customs.run_command import (
+    CURRENT_CHILD_THREADS,
+    compute_child_thread_limit,
+    is_current_request_cancelled,
+    send_many_to_trash,
+    send_to_trash,
+)
 from customs.check_deps import MissingDependencyError
 from customs.hwaccel import get_optimal_workers
+
+_ORIG_SEND_TO_TRASH = send_to_trash
+_TMP_DIR_CACHE = {}
+_TMP_DIR_LOCK = threading.Lock()
 
 FAILED_RUN_FILE = Path.home() / ".convergent_failed.json"
 
@@ -166,18 +177,27 @@ def get_convergent_tmp_dir() -> Path:
     Returns ~/.convergent/tmp directory, ensuring it exists and is writable.
     Falls back to system temp directory if ~/.convergent cannot be created or written to (e.g. permission denied).
     Replaces repo-root .convergent_tmp to avoid modifying repo and avoid permission errors in read-only installs.
+    Caches the probed directory per Path.home() so repeated calls avoid filesystem probe churn.
     """
+    home_key = str(Path.home())
+    with _TMP_DIR_LOCK:
+        cached = _TMP_DIR_CACHE.get(home_key)
+    if cached is not None and cached.is_dir():
+        return cached
+
     try:
         tmp_dir = Path.home() / ".convergent" / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         probe = tmp_dir / f".probe_{uuid.uuid4().hex[:8]}"
         probe.touch()
         probe.unlink()
-        return tmp_dir
     except (PermissionError, OSError):
         tmp_dir = Path(tempfile.gettempdir()) / "convergent_tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        return tmp_dir
+
+    with _TMP_DIR_LOCK:
+        _TMP_DIR_CACHE[home_key] = tmp_dir
+    return tmp_dir
 
 
 def get_expected_output_path(source_file: Path, target_format: str, output_dir: Path = None) -> Path:
@@ -463,9 +483,12 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                 "dpi": dpi,
             }
             remaining_after_cache = []
-            for f in files:
-                out_path = target_map.get(f, get_expected_output_path(f, target_format, output_dir=out_dir_path))
-                is_valid, reason = cache_mgr.is_cached_valid(f, out_path, params_for_cache)
+            check_pairs = [
+                (f, target_map.get(f, get_expected_output_path(f, target_format, output_dir=out_dir_path)))
+                for f in files
+            ]
+            batch_results = cache_mgr.check_batch(check_pairs, params_for_cache)
+            for f, out_path, is_valid, reason in batch_results:
                 if is_valid:
                     cached_count += 1
                     cached_skipped_files.append((f, out_path, reason))
@@ -706,7 +729,69 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
         for f in files:
             if f not in target_map:
                 target_map[f] = get_expected_output_path(f, target_format, output_dir=out_dir_path)
-        
+
+        # Schedule largest files first to minimize tail stragglers in parallel batches
+        def _safe_file_size(p: Path) -> int:
+            try:
+                return p.stat().st_size
+            except OSError:
+                return 0
+
+        scheduled_files = sorted(files, key=_safe_file_size, reverse=True) if len(files) > 1 else list(files)
+        effective_jobs = min(jobs, len(scheduled_files)) if scheduled_files else 1
+        child_threads = compute_child_thread_limit(effective_jobs)
+        pending_cache_saves = 0
+        _CACHE_FLUSH_INTERVAL = 50
+
+        def _submit_batch(executor):
+            proc_kwargs = {}
+            if out_dir_path:
+                proc_kwargs["output_dir"] = out_dir_path
+            futures = {}
+            for f in scheduled_files:
+                ctx = contextvars.copy_context()
+                if child_threads is not None:
+                    ctx.run(CURRENT_CHILD_THREADS.set, child_threads)
+                exp_target = target_map.get(f)
+                kw = dict(proc_kwargs)
+                if out_dir_path:
+                    kw["overwrite"] = overwrite or (f in approved_overwrites)
+                if exp_target and not _is_same_path(exp_target, get_expected_output_path(f, target_format, output_dir=out_dir_path)):
+                    kw["explicit_output_file"] = exp_target
+                    kw["overwrite"] = overwrite or (f in approved_overwrites)
+                fut = executor.submit(
+                    ctx.run, process_single_file, conv, f, target_format,
+                    fps, bitrate, md_pdf_mode, strip_metadata, ocr, stt,
+                    model, language, hwaccel, dpi, **kw
+                )
+                futures[fut] = f
+            return futures
+
+        params_for_cache_resolved = params_for_cache if 'params_for_cache' in locals() else {
+            "target": target_format,
+            "fps": fps,
+            "bitrate": bitrate,
+            "md_pdf_mode": md_pdf_mode,
+            "strip_metadata": strip_metadata,
+            "ocr": ocr,
+            "stt": stt,
+            "model": model,
+            "language": language,
+            "dpi": dpi,
+        }
+
+        def _save_to_cache(orig_file, out_path):
+            nonlocal pending_cache_saves
+            if use_cache and cache_mgr:
+                try:
+                    cache_mgr.save(orig_file, out_path, params_for_cache_resolved, commit=False)
+                    pending_cache_saves += 1
+                    if pending_cache_saves >= _CACHE_FLUSH_INTERVAL:
+                        cache_mgr.flush()
+                        pending_cache_saves = 0
+                except Exception:
+                    pass
+
         if HAS_RICH:
             actual_source_formats = sorted(list(set(f.suffix.lower()[1:].upper() for f in files if f.suffix)))
             if not actual_source_formats:
@@ -724,26 +809,11 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
             ) as progress:
                 task = progress.add_task(f"{source_label} → {target_format}...", total=len(files))
                 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as executor:
-                    proc_kwargs = {}
-                    if out_dir_path:
-                        proc_kwargs["output_dir"] = out_dir_path
-                    futures = {}
-                    for f in files:
-                        ctx = contextvars.copy_context()
-                        exp_target = target_map.get(f)
-                        kw = dict(proc_kwargs)
-                        if out_dir_path:
-                            kw["overwrite"] = overwrite or (f in approved_overwrites)
-                        if exp_target and not _is_same_path(exp_target, get_expected_output_path(f, target_format, output_dir=out_dir_path)):
-                            kw["explicit_output_file"] = exp_target
-                            kw["overwrite"] = overwrite or (f in approved_overwrites)
-                        fut = executor.submit(ctx.run, process_single_file, conv, f, target_format, fps, bitrate, md_pdf_mode, strip_metadata, ocr, stt, model, language, hwaccel, dpi, **kw)
-                        futures[fut] = f
+                with concurrent.futures.ThreadPoolExecutor(max_workers=effective_jobs) as executor:
+                    futures = _submit_batch(executor)
                     
                     try:
                         for future in concurrent.futures.as_completed(futures):
-                            from customs.run_command import is_current_request_cancelled
                             if is_current_request_cancelled():
                                 for remaining_fut in futures:
                                     remaining_fut.cancel()
@@ -758,26 +828,7 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                                 if isinstance(success_map, dict):
                                     if not _is_same_path(out_path, orig_file):
                                         success_map[out_path] = orig_file
-                                if use_cache and cache_mgr:
-                                    try:
-                                        if 'params_for_cache' not in locals():
-                                            params_for_cache_local = {
-                                                "target": target_format,
-                                                "fps": fps,
-                                                "bitrate": bitrate,
-                                                "md_pdf_mode": md_pdf_mode,
-                                                "strip_metadata": strip_metadata,
-                                                "ocr": ocr,
-                                                "stt": stt,
-                                                "model": model,
-                                                "language": language,
-                                                "dpi": dpi,
-                                            }
-                                        else:
-                                            params_for_cache_local = params_for_cache
-                                        cache_mgr.save(orig_file, out_path, params_for_cache_local)
-                                    except Exception:
-                                        pass
+                                _save_to_cache(orig_file, out_path)
                                 
                                 if error != "Skipped (Same format)":
                                     progress.console.print(f" [bold green]✓[/bold green] {escape(name)} [dim]→ {duration:.1f}s[/dim]")
@@ -798,58 +849,43 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                             fut.cancel()
                         raise
         else:
-            # Fallback for systems without rich
-            for f in files:
-                completed_files.add(f)
-                exp_target = target_map.get(f)
-                proc_kwargs = {}
-                if out_dir_path:
-                    proc_kwargs["output_dir"] = out_dir_path
-                    proc_kwargs["overwrite"] = overwrite or (f in approved_overwrites)
-                if exp_target and not _is_same_path(exp_target, get_expected_output_path(f, target_format, output_dir=out_dir_path)):
-                    proc_kwargs["explicit_output_file"] = exp_target
-                    proc_kwargs["overwrite"] = overwrite or (f in approved_overwrites)
-                name, success, error, duration = process_single_file(conv, f, target_format, fps, bitrate, md_pdf_mode, strip_metadata, ocr, stt, model, language, hwaccel, dpi, **proc_kwargs)
-                if success:
-                    success_count += 1
-                    out_path = exp_target or get_expected_output_path(f, target_format, output_dir=out_dir_path)
-                    converted_files.append(out_path)
-                    if isinstance(success_map, dict):
-                        if not _is_same_path(out_path, f):
-                            success_map[out_path] = f
-                    if use_cache and cache_mgr:
-                        try:
-                            # Ensure params_for_cache exists (may not if cache init failed earlier)
-                            if 'params_for_cache' not in locals():
-                                params_for_cache_local = {
-                                    "target": target_format,
-                                    "fps": fps,
-                                    "bitrate": bitrate,
-                                    "md_pdf_mode": md_pdf_mode,
-                                    "strip_metadata": strip_metadata,
-                                    "ocr": ocr,
-                                    "stt": stt,
-                                    "model": model,
-                                    "language": language,
-                                }
-                            else:
-                                params_for_cache_local = params_for_cache
-                            cache_mgr.save(f, out_path, params_for_cache_local)
-                        except Exception:
-                            pass
-                    
-                    if error != "Skipped (Same format)":
-                        console.print(f" > {escape(name)}... [bold green]DONE[/bold green] [dim]({duration:.1f}s)[/dim]")
-                else:
-                    fail_count += 1
-                    failed_files.append(f)
-                    if failed_details is not None:
-                        failed_details.append({"file": str(f), "name": name, "error": error})
-                    console.print(f" > {escape(name)}... [bold red]FAILED[/bold red] [dim]({duration:.1f}s)[/dim]")
-                    if error:
-                        error_lines = error.strip().splitlines()
-                        formatted_error = "\n".join("   " + line for line in error_lines)
-                        console.print(f"[dim]{escape(formatted_error)}[/dim]")
+            # Parallel execution even on systems without rich
+            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_jobs) as executor:
+                futures = _submit_batch(executor)
+                try:
+                    for future in concurrent.futures.as_completed(futures):
+                        if is_current_request_cancelled():
+                            for remaining_fut in futures:
+                                remaining_fut.cancel()
+                            break
+                        orig_file = futures[future]
+                        completed_files.add(orig_file)
+                        name, success, error, duration = future.result()
+                        if success:
+                            success_count += 1
+                            out_path = target_map.get(orig_file, get_expected_output_path(orig_file, target_format, output_dir=out_dir_path))
+                            converted_files.append(out_path)
+                            if isinstance(success_map, dict):
+                                if not _is_same_path(out_path, orig_file):
+                                    success_map[out_path] = orig_file
+                            _save_to_cache(orig_file, out_path)
+                            
+                            if error != "Skipped (Same format)":
+                                console.print(f" > {escape(name)}... [bold green]DONE[/bold green] [dim]({duration:.1f}s)[/dim]")
+                        else:
+                            fail_count += 1
+                            failed_files.append(orig_file)
+                            if failed_details is not None:
+                                failed_details.append({"file": str(orig_file), "name": name, "error": error})
+                            console.print(f" > {escape(name)}... [bold red]FAILED[/bold red] [dim]({duration:.1f}s)[/dim]")
+                            if error:
+                                error_lines = error.strip().splitlines()
+                                formatted_error = "\n".join("   " + line for line in error_lines)
+                                console.print(f"[dim]{escape(formatted_error)}[/dim]")
+                except KeyboardInterrupt:
+                    for fut in futures:
+                        fut.cancel()
+                    raise
     except MissingDependencyError as e:
         failed_files.extend(f for f in files if f not in failed_files)
         if failed_details is not None:
@@ -934,43 +970,42 @@ def prompt_move_files(console, get_char, get_input, file_paths, original_files=N
     console.print(" [bold cyan]Q.[/bold cyan] Quit")
     choice = get_char("\nSelect Option (or any other key to continue): ")
     
-    if choice.lower() == 'd' and original_files:
-        deleted_count = 0
-        for path in original_files:
+    def _trash_or_delete_batch(target_paths):
+        existing_objs = []
+        for path in target_paths:
             path_obj = Path(os.path.expanduser(path))
             if path_obj.exists() or path_obj.is_symlink():
-                if send_to_trash(path_obj):
-                    deleted_count += 1
-                else:
-                    try:
-                        if path_obj.is_dir():
-                            shutil.rmtree(path_obj)
-                        else:
-                            path_obj.unlink()
-                        deleted_count += 1
-                    except Exception as e:
-                        console.print(f"[bold red]Error deleting {path_obj.name}: {e}[/bold red]")
+                existing_objs.append(path_obj)
+        if not existing_objs:
+            return 0
+        if send_to_trash is _ORIG_SEND_TO_TRASH and len(existing_objs) > 1:
+            trash_results = send_many_to_trash(existing_objs)
+        else:
+            trash_results = {p: send_to_trash(p) for p in existing_objs}
+        count = 0
+        for path_obj in existing_objs:
+            if trash_results.get(path_obj):
+                count += 1
+            else:
+                try:
+                    if path_obj.is_dir() and not path_obj.is_symlink():
+                        shutil.rmtree(path_obj)
+                    else:
+                        path_obj.unlink()
+                    count += 1
+                except Exception as e:
+                    console.print(f"[bold red]Error deleting {path_obj.name}: {e}[/bold red]")
+        return count
+
+    if choice.lower() == 'd' and original_files:
+        deleted_count = _trash_or_delete_batch(original_files)
         if deleted_count > 0:
             console.print(f"[bold green]Successfully deleted {deleted_count} original file(s) (moved to Trash).[/bold green]")
         else:
             console.print("[yellow]No original files were deleted.[/yellow]")
         get_char("\nPress any key to continue...")
     elif choice.lower() == 'u':
-        undone_count = 0
-        for path in file_paths:
-            path_obj = Path(path)
-            if path_obj.exists() or path_obj.is_symlink():
-                if send_to_trash(path_obj):
-                    undone_count += 1
-                else:
-                    try:
-                        if path_obj.is_dir():
-                            shutil.rmtree(path_obj)
-                        else:
-                            path_obj.unlink()
-                        undone_count += 1
-                    except Exception as e:
-                        console.print(f"[bold red]Error deleting {path_obj.name}: {e}[/bold red]")
+        undone_count = _trash_or_delete_batch(file_paths)
         if undone_count > 0:
             console.print(f"[bold green]Successfully undone conversion. Trashed {undone_count} file(s).[/bold green]")
         else:

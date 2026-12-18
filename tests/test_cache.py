@@ -291,7 +291,7 @@ class TestCache(unittest.TestCase):
         db_path = self.dir_path / "migration_cache.sqlite"
         mgr1 = CacheManager(db_path=db_path, ttl_days=30.0)
         version = mgr1.conn.execute("PRAGMA user_version;").fetchone()[0]
-        self.assertEqual(version, 1)
+        self.assertEqual(version, 2)
         mgr1.close()
 
         with patch.object(CacheManager, "prune") as mock_prune:

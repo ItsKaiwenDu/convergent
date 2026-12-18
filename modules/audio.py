@@ -1,8 +1,41 @@
+import json
 import re
+import shutil
 import subprocess
 import functools
 from pathlib import Path
-from customs.run_command import run_command
+from customs.run_command import apply_ffmpeg_thread_limit, run_command, which_cached
+
+
+def _probe_audio_codecs(source: Path):
+    """Return set of audio codec names via ffprobe, or None if unavailable."""
+    if not which_cached("ffprobe", shutil.which):
+        return None
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "a",
+                "-show_entries", "stream=codec_name",
+                "-of", "json",
+                str(source),
+            ],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode != 0:
+            return None
+        data = json.loads(res.stdout or "{}")
+        codecs = {
+            (s.get("codec_name") or "").lower()
+            for s in (data.get("streams") or [])
+            if s.get("codec_name")
+        }
+        return codecs or None
+    except Exception:
+        return None
 
 def required_dependencies(source_format, target_format, **options):
     return ["ffmpeg"]
@@ -78,6 +111,17 @@ def convert_audio(source, target_ext, bitrate=None):
         if not valid or not b_val:
             return False, f"Invalid bitrate '{bitrate}'. Examples of valid bitrates: '128k', '192k', '256k', '320k', '256000'."
 
+    if bitrate is None and source.suffix.lower() in (".m4a", ".aac") and target_upper in ("M4A", "AAC"):
+        a_codecs = _probe_audio_codecs(source)
+        if a_codecs == {"aac"}:
+            copy_cmd = apply_ffmpeg_thread_limit([
+                "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
+                "-c:a", "copy", str(output),
+            ])
+            copy_ok, _ = run_command(copy_cmd)
+            if copy_ok:
+                return True, ""
+
     if target_upper == "MP3":
         if b_val:
             cmd += ["-acodec", "libmp3lame", "-b:a", b_val]
@@ -103,5 +147,5 @@ def convert_audio(source, target_ext, bitrate=None):
             cmd += ["-b:a", b_val]
     
     cmd.append(str(output))
-    return run_command(cmd)
+    return run_command(apply_ffmpeg_thread_limit(cmd))
 

@@ -91,7 +91,7 @@ def get_video_encoder(target_ext, mode="auto"):
 
     if ext not in ("MP4", "MOV", "MKV", "AVI"):
         if ext == "WEBM":
-            return ("libvpx-vp9", ["-b:v", "0", "-crf", "30"], "🐢 libvpx-vp9")
+            return ("libvpx-vp9", ["-b:v", "0", "-crf", "30", "-row-mt", "1", "-cpu-used", "4"], "🐢 libvpx-vp9")
         return (None, [], "")
 
     if mode == "none":

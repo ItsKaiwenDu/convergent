@@ -5,7 +5,7 @@ import subprocess
 import sys
 import shutil
 from pathlib import Path
-from customs.run_command import run_command
+from customs.run_command import run_command, which_cached
 from modules import macos_image
 
 _SINGLE_FRAME_TARGETS = frozenset({"JPG", "PNG", "BMP", "HEIC", "HEIF", "AVIF"})
@@ -25,7 +25,7 @@ def required_dependencies(source_format, target_format, strip_metadata=False, **
         if macos_image.is_available() and target_format in macos_image.SUPPORTED_TARGETS:
             return []
         if (
-            shutil.which("sips")
+            which_cached("sips", shutil.which)
             and target_format in ("JPG", "PNG", "TIF", "BMP", "GIF", "PDF")
             and not strip_metadata
         ):
@@ -147,8 +147,10 @@ def _get_sips_orientation_flags(source: Path):
 def convert_image(source, target_ext, strip_metadata=False):
     output = source.with_suffix(f".{target_ext.lower()}")
     target_upper = target_ext.upper()
-    has_magick = bool(shutil.which("magick") or shutil.which("convert"))
-    cmd_name = "magick" if shutil.which("magick") else ("convert" if shutil.which("convert") else "magick")
+    magick_path = which_cached("magick", shutil.which)
+    convert_path = None if magick_path else which_cached("convert", shutil.which)
+    has_magick = bool(magick_path or convert_path)
+    cmd_name = "magick" if magick_path else ("convert" if convert_path else "magick")
     
     try:
         is_inplace = os.path.samefile(source, output) if (source.exists() and output.exists()) else (source.resolve() == output.resolve())
@@ -195,7 +197,7 @@ def convert_image(source, target_ext, strip_metadata=False):
             )
 
         # Fallback on macOS: sips / ImageMagick when CoreImage did not handle the conversion
-        if source.suffix.lower() != ".svg" and not res and sys.platform == "darwin" and shutil.which("sips"):
+        if source.suffix.lower() != ".svg" and not res and sys.platform == "darwin" and which_cached("sips", shutil.which):
             sips_targets = {
                 "JPG": "jpeg",
                 "PNG": "png",

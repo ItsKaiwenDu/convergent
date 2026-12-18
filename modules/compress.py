@@ -3,7 +3,7 @@ import uuid
 import subprocess
 import shutil
 from pathlib import Path
-from customs.run_command import run_command, send_to_trash
+from customs.run_command import run_command, send_to_trash, which_cached
 
 from customs.console import console
 
@@ -106,7 +106,7 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
                 rel_paths.append(f"./{target_name}")
         
         sevenzip_exec = "7z"
-        if not shutil.which("7z") and shutil.which("7zz"):
+        if not which_cached("7z", shutil.which) and which_cached("7zz", shutil.which):
             sevenzip_exec = "7zz"
 
         required_exec = {
@@ -120,7 +120,7 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
         }.get(format_choice)
 
         if required_exec:
-            if not shutil.which(required_exec):
+            if not which_cached(required_exec, shutil.which):
                 if format_choice == "7Z":
                     return False, "7-Zip is not installed on your system.\nTo install it, run:\n   brew install sevenzip", None
                 elif required_exec == "rar":

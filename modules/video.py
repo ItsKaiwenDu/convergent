@@ -2,7 +2,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
-from customs.run_command import run_command
+from customs.run_command import apply_ffmpeg_thread_limit, run_command, which_cached
 from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts
 
 _STREAM_COPY_ALLOWLIST = {
@@ -20,10 +20,18 @@ _STREAM_COPY_ALLOWLIST = {
     ),
 }
 
+_AUDIO_EXTRACT_COPY_ALLOWLIST = {
+    "MP3": {"mp3"},
+    "M4A": {"aac"},
+    "AAC": {"aac"},
+    "FLAC": {"flac"},
+    "OGG": {"opus", "vorbis"},
+}
+
 
 def _probe_stream_codecs(source: Path):
     """Return (video_codecs, audio_codecs) sets via ffprobe, or (None, None) if unavailable."""
-    if not shutil.which("ffprobe"):
+    if not which_cached("ffprobe", shutil.which):
         return None, None
     try:
         res = subprocess.run(
@@ -97,8 +105,26 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
     cmd = ["ffmpeg", "-i", str(source), "-y", "-loglevel", "error"]
 
     if target_upper in ("MP4", "MOV", "MKV", "AVI"):
+        probed_a_codecs = None
+        did_probe = False
+        allowed = _STREAM_COPY_ALLOWLIST.get(target_upper)
+
         if fps is None and bitrate is None:
-            copy_mode, v_codecs = _plan_stream_copy(source, target_upper)
+            if allowed and _can_stream_copy is _ORIGINAL_CAN_STREAM_COPY:
+                v_codecs, probed_a_codecs = _probe_stream_codecs(source)
+                did_probe = True
+                if v_codecs:
+                    allowed_v, allowed_a = allowed
+                    if v_codecs.issubset(allowed_v):
+                        copy_mode = "full" if probed_a_codecs.issubset(allowed_a) else "video_only"
+                    else:
+                        copy_mode = "none"
+                else:
+                    copy_mode = "none"
+                    v_codecs = set()
+            else:
+                copy_mode, v_codecs = _plan_stream_copy(source, target_upper)
+
             if copy_mode == "full":
                 copy_cmd = [
                     "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
@@ -107,7 +133,7 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
                 if target_upper == "MP4" and "hevc" in v_codecs:
                     copy_cmd += ["-tag:v", "hvc1"]
                 copy_cmd += ["-c", "copy", str(output)]
-                copy_ok, _ = run_command(copy_cmd)
+                copy_ok, _ = run_command(apply_ffmpeg_thread_limit(copy_cmd))
                 if copy_ok:
                     return True, ""
             elif copy_mode == "video_only":
@@ -118,9 +144,19 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
                 if target_upper == "MP4" and "hevc" in v_codecs:
                     hybrid_cmd += ["-tag:v", "hvc1"]
                 hybrid_cmd += ["-c:v", "copy", "-c:a", "aac", str(output)]
-                hybrid_ok, _ = run_command(hybrid_cmd)
+                hybrid_ok, _ = run_command(apply_ffmpeg_thread_limit(hybrid_cmd))
                 if hybrid_ok:
                     return True, ""
+
+        can_copy_audio = False
+        if fps is None and allowed is not None:
+            if not did_probe and _can_stream_copy is _ORIGINAL_CAN_STREAM_COPY:
+                _, probed_a_codecs = _probe_stream_codecs(source)
+                did_probe = True
+            if probed_a_codecs and probed_a_codecs.issubset(allowed[1]):
+                can_copy_audio = True
+
+        audio_codec_flag = "copy" if can_copy_audio else "aac"
 
         encoder, extra_flags, mode_tag = get_video_encoder(target_upper, hwaccel)
         if bitrate:
@@ -137,21 +173,34 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
             extra_flags = filtered_flags
 
         pre_input_flags, extra_vf_filters, post_flags = get_hwaccel_cmd_parts(encoder, extra_flags)
-        transcode_cmd = ["ffmpeg"] + pre_input_flags + ["-i", str(source), "-y", "-loglevel", "error"]
-        if extra_vf_filters:
-            transcode_cmd += ["-vf", ",".join(extra_vf_filters)]
-        transcode_cmd += ["-c:v", encoder] + post_flags + ["-c:a", "aac"]
-        if fps:
-            transcode_cmd += ["-r", str(fps)]
-        if bitrate:
-            transcode_cmd += ["-b:v", str(bitrate)]
-        transcode_cmd.append(str(output))
+
+        def _build_transcode_cmd(enc, pre_f, vf_f, post_f, a_codec):
+            t_cmd = ["ffmpeg"] + pre_f + ["-i", str(source), "-y", "-loglevel", "error"]
+            if vf_f:
+                t_cmd += ["-vf", ",".join(vf_f)]
+            t_cmd += ["-c:v", enc] + post_f + ["-c:a", a_codec]
+            if fps:
+                t_cmd += ["-r", str(fps)]
+            if bitrate:
+                t_cmd += ["-b:v", str(bitrate)]
+            t_cmd.append(str(output))
+            return apply_ffmpeg_thread_limit(t_cmd)
+
+        transcode_cmd = _build_transcode_cmd(encoder, pre_input_flags, extra_vf_filters, post_flags, audio_codec_flag)
 
         success, err = run_command(transcode_cmd)
         if success:
             return True, ""
-        
-        # Hardware transcode failed; fallback to software libx264
+
+        # If audio stream copy failed during software transcode, retry re-encoding audio to AAC
+        if encoder == "libx264" and can_copy_audio:
+            retry_cmd = _build_transcode_cmd(encoder, pre_input_flags, extra_vf_filters, post_flags, "aac")
+            success_retry, err_retry = run_command(retry_cmd)
+            if success_retry:
+                return True, ""
+            return False, err_retry
+
+        # Hardware transcode failed; fallback to software libx264 (with AAC audio)
         if encoder != "libx264":
             fallback_cmd = [
                 "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
@@ -162,7 +211,7 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
             if bitrate:
                 fallback_cmd += ["-b:v", str(bitrate)]
             fallback_cmd.append(str(output))
-            success_fb, err_fb = run_command(fallback_cmd)
+            success_fb, err_fb = run_command(apply_ffmpeg_thread_limit(fallback_cmd))
             if success_fb:
                 return True, ""
             return False, f"Hardware encoding failed ({err}); software fallback also failed ({err_fb})"
@@ -170,9 +219,9 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
 
     elif target_upper == "WEBM":
         if bitrate:
-            cmd += ["-c:v", "libvpx-vp9", "-c:a", "libopus"]
+            cmd += ["-c:v", "libvpx-vp9", "-row-mt", "1", "-cpu-used", "4", "-c:a", "libopus"]
         else:
-            cmd += ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-c:a", "libopus"]
+            cmd += ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-row-mt", "1", "-cpu-used", "4", "-c:a", "libopus"]
         if fps:
             cmd += ["-r", str(fps)]
         if bitrate:
@@ -192,6 +241,18 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
             valid, b_val = parse_audio_bitrate(bitrate)
             if not valid or not b_val:
                 return False, f"Invalid bitrate '{bitrate}'. Examples of valid bitrates: '128k', '192k', '256k', '320k', '256000'."
+
+        allowed_extract = _AUDIO_EXTRACT_COPY_ALLOWLIST.get(target_upper)
+        if bitrate is None and allowed_extract:
+            _, a_codecs = _probe_stream_codecs(source)
+            if a_codecs and len(a_codecs) == 1 and a_codecs.issubset(allowed_extract):
+                copy_audio_cmd = apply_ffmpeg_thread_limit([
+                    "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
+                    "-vn", "-c:a", "copy", str(output),
+                ])
+                copy_ok, _ = run_command(copy_audio_cmd)
+                if copy_ok:
+                    return True, ""
 
         if target_upper == "MP3":
             if b_val:
@@ -219,5 +280,5 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
                 cmd += ["-b:a", b_val]
 
     cmd.append(str(output))
-    return run_command(cmd)
+    return run_command(apply_ffmpeg_thread_limit(cmd))
 

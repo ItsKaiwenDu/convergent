@@ -17,7 +17,6 @@ import shutil
 import tempfile
 import asyncio
 import zipfile
-import tarfile
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple, Union, Literal, Annotated
 from pydantic import BeforeValidator
@@ -1685,12 +1684,6 @@ def decompress(
                 archive_member_count = len([
                     m for m in zf.namelist()
                     if not m.endswith('/') and not m.startswith('__MACOSX/') and not Path(m).name.startswith('._')
-                ])
-        elif tarfile.is_tarfile(full_path):
-            with tarfile.open(full_path, 'r') as tf:
-                archive_member_count = len([
-                    m for m in tf.getmembers()
-                    if m.isfile() and not m.name.startswith("._") and "/._" not in m.name
                 ])
     except Exception:
         archive_member_count = None

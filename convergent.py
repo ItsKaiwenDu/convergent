@@ -31,17 +31,38 @@ import subprocess
 import sys
 import argparse
 import shlex
+import importlib
+import concurrent.futures
 from pathlib import Path
-from modules import pdf_manip, image, video, audio, doc, compress, decompress, combine, split, ocr, stt
 from customs import shortcut, file_process
 from customs.file_process import prompt_move_files, FORMAT_REGISTRY, load_failed_run, clear_failed_run, process_stream, retry_options, is_ignored_system_file
 from customs.check_deps import ensure_dependencies, MissingDependencyError
 from customs.run_command import run_command
+from customs.hwaccel import get_optimal_workers
 from customs.console import (
     console, set_stderr_mode, get_input, get_char, get_choice,
     prompt_fps, prompt_bitrate, prompt_strip_metadata,
     clean_paths, flush_stdin, prompt_paths as _console_prompt_paths, prompt_destination
 )
+
+_LAZY_MODULES = frozenset({
+    "pdf_manip", "image", "video", "audio", "doc",
+    "compress", "decompress", "combine", "split", "ocr", "stt",
+})
+
+
+def _get_module(name: str):
+    mod = globals().get(name)
+    if mod is None:
+        mod = importlib.import_module(f"modules.{name}")
+        globals()[name] = mod
+    return mod
+
+
+def __getattr__(name: str):
+    if name in _LAZY_MODULES:
+        return _get_module(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 def clear_screen():
     os.system('cls' if os.name == 'nt' else 'clear')
@@ -91,52 +112,53 @@ class Converter:
             if fmt is None:
                 continue
             if fmt.category_id in ("3", "4"):
-                domain = video if fmt.category_id == "3" else audio
+                domain_name = "video" if fmt.category_id == "3" else "audio"
                 if options.get("stt") or target_format in ("TXT", "MD", "SRT", "VTT"):
-                    domain = stt
+                    domain_name = "stt"
             elif fmt.category_id == "2" or source == "PDF":
-                domain = pdf_manip if source == "PDF" else image
+                domain_name = "pdf_manip" if source == "PDF" else "image"
                 if options.get("ocr") or target_format in ("TXT", "MD", "DOCX"):
-                    domain = ocr
+                    domain_name = "ocr"
             else:
-                domain = doc
-            needs_model = needs_model or domain is stt
+                domain_name = "doc"
+            domain = _get_module(domain_name)
+            needs_model = needs_model or domain_name == "stt"
             tools.extend(domain.required_dependencies(source, target_format, **options))
         if not ensure_dependencies(tools, interactive=interactive, install=self.install_deps):
             return False
         if needs_model:
-            return stt.prepare_model(options.get("model", "base"), interactive=interactive, install=self.install_deps)
+            return _get_module("stt").prepare_model(options.get("model", "base"), interactive=interactive, install=self.install_deps)
         return True
 
     def convert_heic(self, source, target_ext, strip_metadata=False, **kwargs):
-        return image.convert_heic(source, target_ext, strip_metadata=strip_metadata)
+        return _get_module("image").convert_heic(source, target_ext, strip_metadata=strip_metadata)
 
     def convert_video(self, source, target_ext, fps=None, bitrate=None, **kwargs):
         is_stt = kwargs.get("stt", False) or target_ext.upper() in ("TXT", "SRT", "VTT", "MD")
         if is_stt:
             return self.convert_stt(source, target_ext, **kwargs)
-        return video.convert_video(source, target_ext, fps, bitrate, hwaccel=kwargs.get("hwaccel", "auto"))
+        return _get_module("video").convert_video(source, target_ext, fps, bitrate, hwaccel=kwargs.get("hwaccel", "auto"))
 
     def convert_audio(self, source, target_ext, bitrate=None, **kwargs):
         is_stt = kwargs.get("stt", False) or target_ext.upper() in ("TXT", "SRT", "VTT", "MD")
         if is_stt:
             return self.convert_stt(source, target_ext, **kwargs)
-        return audio.convert_audio(source, target_ext, bitrate)
+        return _get_module("audio").convert_audio(source, target_ext, bitrate)
 
     def convert_stt(self, source, target_ext, **kwargs):
-        return stt.convert_audio_to_text(source, target_ext, **kwargs)
+        return _get_module("stt").convert_audio_to_text(source, target_ext, **kwargs)
 
     def convert_office(self, source, target_ext, **kwargs):
-        return doc.convert_office(source, target_ext)
+        return _get_module("doc").convert_office(source, target_ext)
 
     def convert_image(self, source, target_ext, strip_metadata=False, **kwargs):
         is_ocr = kwargs.get("ocr", False) or target_ext.upper() in ("TXT", "MD", "DOCX")
         if is_ocr:
             return self.convert_ocr(source, target_ext, **kwargs)
-        return image.convert_image(source, target_ext, strip_metadata=strip_metadata)
+        return _get_module("image").convert_image(source, target_ext, strip_metadata=strip_metadata)
 
     def convert_ocr(self, source, target_ext, **kwargs):
-        return ocr.convert_image_to_text(source, target_ext, **kwargs)
+        return _get_module("ocr").convert_image_to_text(source, target_ext, **kwargs)
 
     def convert_pdf(self, source, target_ext, **kwargs):
         is_ocr = kwargs.get("ocr", False) or target_ext.upper() in ("TXT", "MD", "DOCX")
@@ -144,16 +166,16 @@ class Converter:
             return self.convert_ocr(source, target_ext, **kwargs)
         dpi = kwargs.get("dpi", 300)
         output_dir = kwargs.get("output_dir", None)
-        return pdf_manip.convert_pdf_to_image(source, target_ext, dpi=dpi, output_dir=output_dir)
+        return _get_module("pdf_manip").convert_pdf_to_image(source, target_ext, dpi=dpi, output_dir=output_dir)
 
     def convert_markdown(self, source, target_ext, md_pdf_mode=None, **kwargs):
-        return doc.convert_markdown(source, target_ext, md_pdf_mode, **kwargs)
+        return _get_module("doc").convert_markdown(source, target_ext, md_pdf_mode, **kwargs)
 
     def convert_html(self, source, target_ext, **kwargs):
-        return doc.convert_html(source, target_ext, **kwargs)
+        return _get_module("doc").convert_html(source, target_ext, **kwargs)
 
     def convert_txt(self, source, target_ext, md_pdf_mode=None, **kwargs):
-        return doc.convert_txt(source, target_ext, md_pdf_mode=md_pdf_mode, **kwargs)
+        return _get_module("doc").convert_txt(source, target_ext, md_pdf_mode=md_pdf_mode, **kwargs)
 
     @staticmethod
     def _is_input_collision(paths, output_path, interactive=True):
@@ -162,9 +184,10 @@ class Converter:
         try:
             out_p = Path(os.path.expanduser(str(output_path))).resolve()
             if any(Path(os.path.expanduser(str(p))).resolve() == out_p for p in paths):
-                combine.LAST_COMBINE_ERROR = combine.ERR_DEST_IS_INPUT
+                combine_mod = _get_module("combine")
+                combine_mod.LAST_COMBINE_ERROR = combine_mod.ERR_DEST_IS_INPUT
                 if interactive:
-                    console.print(f"[bold red]{combine.LAST_COMBINE_ERROR}[/bold red]")
+                    console.print(f"[bold red]{combine_mod.LAST_COMBINE_ERROR}[/bold red]")
                 return True
         except Exception:
             pass
@@ -173,94 +196,109 @@ class Converter:
     def combine_pdfs(self, paths, output_path=None, interactive=True):
         if self._is_input_collision(paths, output_path, interactive=interactive):
             return None
-        if not ensure_dependencies(combine.required_dependencies("pdf"), interactive=interactive, install=self.install_deps):
+        combine_mod = _get_module("combine")
+        if not ensure_dependencies(combine_mod.required_dependencies("pdf"), interactive=interactive, install=self.install_deps):
             return None
-        return combine.combine_pdfs(paths, output_path=output_path, interactive=interactive)
+        return combine_mod.combine_pdfs(paths, output_path=output_path, interactive=interactive)
 
     def combine_videos(self, paths, output_path=None, interactive=True, hwaccel="auto"):
         if self._is_input_collision(paths, output_path, interactive=interactive):
             return None
-        if not ensure_dependencies(combine.required_dependencies("video"), interactive=interactive, install=self.install_deps):
+        combine_mod = _get_module("combine")
+        if not ensure_dependencies(combine_mod.required_dependencies("video"), interactive=interactive, install=self.install_deps):
             return None
-        return combine.combine_videos(paths, output_path=output_path, interactive=interactive, hwaccel=hwaccel)
+        return combine_mod.combine_videos(paths, output_path=output_path, interactive=interactive, hwaccel=hwaccel)
 
     def combine_audios(self, paths, output_path=None, interactive=True):
         if self._is_input_collision(paths, output_path, interactive=interactive):
             return None
-        if not ensure_dependencies(combine.required_dependencies("audio"), interactive=interactive, install=self.install_deps):
+        combine_mod = _get_module("combine")
+        if not ensure_dependencies(combine_mod.required_dependencies("audio"), interactive=interactive, install=self.install_deps):
             return None
-        return combine.combine_audios(paths, output_path=output_path, interactive=interactive)
+        return combine_mod.combine_audios(paths, output_path=output_path, interactive=interactive)
 
     def combine_gifs(self, paths, output_path=None, interactive=True):
         if self._is_input_collision(paths, output_path, interactive=interactive):
             return None
-        if not ensure_dependencies(combine.required_dependencies("gif"), interactive=interactive, install=self.install_deps):
+        combine_mod = _get_module("combine")
+        if not ensure_dependencies(combine_mod.required_dependencies("gif"), interactive=interactive, install=self.install_deps):
             return None
-        return combine.combine_gifs(paths, output_path=output_path, interactive=interactive)
+        return combine_mod.combine_gifs(paths, output_path=output_path, interactive=interactive)
 
     def combine_docx(self, paths, output_path=None, interactive=True):
         if self._is_input_collision(paths, output_path, interactive=interactive):
             return None
-        if not ensure_dependencies(combine.required_dependencies("docx"), interactive=interactive, install=self.install_deps):
+        combine_mod = _get_module("combine")
+        if not ensure_dependencies(combine_mod.required_dependencies("docx"), interactive=interactive, install=self.install_deps):
             return None
-        return combine.combine_docx(paths, output_path=output_path, interactive=interactive)
+        return combine_mod.combine_docx(paths, output_path=output_path, interactive=interactive)
 
     def combine_pptx(self, paths, output_path=None, interactive=True):
         if self._is_input_collision(paths, output_path, interactive=interactive):
             return None
-        if not ensure_dependencies(combine.required_dependencies("pptx"), interactive=interactive, install=self.install_deps):
+        combine_mod = _get_module("combine")
+        if not ensure_dependencies(combine_mod.required_dependencies("pptx"), interactive=interactive, install=self.install_deps):
             return None
-        return combine.combine_pptx(paths, output_path=output_path, interactive=interactive)
+        return combine_mod.combine_pptx(paths, output_path=output_path, interactive=interactive)
 
     def combine_txt(self, paths, output_path=None, interactive=True):
         if self._is_input_collision(paths, output_path, interactive=interactive):
             return None
-        if not ensure_dependencies(combine.required_dependencies("txt"), interactive=interactive, install=self.install_deps):
+        combine_mod = _get_module("combine")
+        if not ensure_dependencies(combine_mod.required_dependencies("txt"), interactive=interactive, install=self.install_deps):
             return None
-        return combine.combine_txt(paths, output_path=output_path, interactive=interactive)
+        return combine_mod.combine_txt(paths, output_path=output_path, interactive=interactive)
 
     def get_pdf_page_count(self, path):
-        return combine.get_pdf_page_count(path)
+        return _get_module("combine").get_pdf_page_count(path)
 
     def split_pdf(self, path, mode="pages", ranges=None, num_parts=None, output_dir=None, interactive=True, display_name=None):
-        if not ensure_dependencies(split.required_dependencies("pdf"), interactive=interactive, install=self.install_deps):
+        split_mod = _get_module("split")
+        if not ensure_dependencies(split_mod.required_dependencies("pdf"), interactive=interactive, install=self.install_deps):
             return None
-        return split.split_pdf(path, mode=mode, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive, display_name=display_name)
+        return split_mod.split_pdf(path, mode=mode, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive, display_name=display_name)
 
     def split_video(self, path, mode="interval", interval=None, ranges=None, num_parts=None, output_dir=None, interactive=True, accurate=False, hwaccel="auto"):
-        if not ensure_dependencies(split.required_dependencies("video"), interactive=interactive, install=self.install_deps):
+        split_mod = _get_module("split")
+        if not ensure_dependencies(split_mod.required_dependencies("video"), interactive=interactive, install=self.install_deps):
             return None
-        return split.split_video(path, mode=mode, interval=interval, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive, accurate=accurate, hwaccel=hwaccel)
+        return split_mod.split_video(path, mode=mode, interval=interval, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive, accurate=accurate, hwaccel=hwaccel)
 
     def split_audio(self, path, mode="interval", interval=None, ranges=None, num_parts=None, output_dir=None, interactive=True):
-        if not ensure_dependencies(split.required_dependencies("audio"), interactive=interactive, install=self.install_deps):
+        split_mod = _get_module("split")
+        if not ensure_dependencies(split_mod.required_dependencies("audio"), interactive=interactive, install=self.install_deps):
             return None
-        return split.split_audio(path, mode=mode, interval=interval, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive)
+        return split_mod.split_audio(path, mode=mode, interval=interval, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive)
 
     def split_gif(self, path, mode="frames", frame_format="png", interval=None, ranges=None, num_parts=None, output_dir=None, interactive=True):
-        if not ensure_dependencies(split.required_dependencies("gif"), interactive=interactive, install=self.install_deps):
+        split_mod = _get_module("split")
+        if not ensure_dependencies(split_mod.required_dependencies("gif"), interactive=interactive, install=self.install_deps):
             return None
-        return split.split_gif(path, mode=mode, frame_format=frame_format, interval=interval, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive)
+        return split_mod.split_gif(path, mode=mode, frame_format=frame_format, interval=interval, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive)
 
     def split_docx(self, path, mode="pages", ranges=None, num_parts=None, output_dir=None, interactive=True):
-        if not ensure_dependencies(split.required_dependencies("docx"), interactive=interactive, install=self.install_deps):
+        split_mod = _get_module("split")
+        if not ensure_dependencies(split_mod.required_dependencies("docx"), interactive=interactive, install=self.install_deps):
             return None
-        return split.split_docx(path, mode=mode, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive)
+        return split_mod.split_docx(path, mode=mode, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive)
 
     def split_pptx(self, path, mode="pages", ranges=None, num_parts=None, output_dir=None, interactive=True):
-        if not ensure_dependencies(split.required_dependencies("pptx"), interactive=interactive, install=self.install_deps):
+        split_mod = _get_module("split")
+        if not ensure_dependencies(split_mod.required_dependencies("pptx"), interactive=interactive, install=self.install_deps):
             return None
-        return split.split_pptx(path, mode=mode, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive)
+        return split_mod.split_pptx(path, mode=mode, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=interactive)
 
     def compress(self, paths, output_name, format_choice, password=None, output_dir=None, interactive=True, overwrite=True):
-        if not ensure_dependencies(compress.required_dependencies(format_choice), interactive=interactive, install=self.install_deps):
+        compress_mod = _get_module("compress")
+        if not ensure_dependencies(compress_mod.required_dependencies(format_choice), interactive=interactive, install=self.install_deps):
             return False, "Installation cancelled.", None
-        return compress.compress(paths, output_name, format_choice, password=password, output_dir=output_dir, overwrite=overwrite)
+        return compress_mod.compress(paths, output_name, format_choice, password=password, output_dir=output_dir, overwrite=overwrite)
 
     def decompress(self, path, output_dir=None, interactive=True, password=None):
-        if not ensure_dependencies(decompress.required_dependencies(path), interactive=interactive, install=self.install_deps):
+        decompress_mod = _get_module("decompress")
+        if not ensure_dependencies(decompress_mod.required_dependencies(path), interactive=interactive, install=self.install_deps):
             return False, "Installation cancelled.", None
-        return decompress.decompress(path, output_dir, password=password)
+        return decompress_mod.decompress(path, output_dir, password=password)
 
     def process_single_file(self, f, target_format, fps=None, bitrate=None, md_pdf_mode=None, strip_metadata=False, ocr=False, stt=False, model="base", language=None, hwaccel="auto", dpi=None, output_dir=None, explicit_output_file=None, overwrite=True):
         return file_process.process_single_file(self, f, target_format, fps=fps, bitrate=bitrate, md_pdf_mode=md_pdf_mode, strip_metadata=strip_metadata, ocr=ocr, stt=stt, model=model, language=language, hwaccel=hwaccel, dpi=dpi, output_dir=output_dir, explicit_output_file=explicit_output_file, overwrite=overwrite)
@@ -342,12 +380,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def handle_combine(conv, paths, console, get_char, get_choice, get_input):
-    buckets = combine.categorize_combine_paths(paths)
+    combine_mod = _get_module("combine")
+    buckets = combine_mod.categorize_combine_paths(paths)
     
     combine_type = None
     available_types = [
         (t_code, t_label)
-        for t_code, t_label, _ in combine.COMBINE_TYPE_DEFS
+        for t_code, t_label, _ in combine_mod.COMBINE_TYPE_DEFS
         if buckets.get(t_code)
     ]
     
@@ -543,8 +582,21 @@ def handle_decompress(conv, paths, console, get_char, get_input, flush_stdin, cl
             return False
 
     decompressed_dirs = []
-    for path in paths:
-        success, error, actual_out_dir = conv.decompress(path, out_dir)
+    if len(paths) > 1:
+        if isinstance(conv, Converter):
+            decomp_mod = _get_module("decompress")
+            req_deps = []
+            for p in paths:
+                req_deps.extend(decomp_mod.required_dependencies(p))
+            if not ensure_dependencies(req_deps, interactive=True, install=conv.install_deps):
+                return False
+        workers = get_optimal_workers(len(paths))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            initial_results = list(executor.map(lambda p: conv.decompress(p, out_dir), paths))
+    else:
+        initial_results = [conv.decompress(p, out_dir) for p in paths]
+
+    for path, (success, error, actual_out_dir) in zip(paths, initial_results):
         if not success and _is_password_decompress_error(path, error):
             for attempt in range(3):
                 prompt_prefix = "Wrong password. " if attempt > 0 else ""

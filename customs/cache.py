@@ -6,14 +6,16 @@ Convergent: Content-Addressable Conversion Cache (Checksum Skip)
 - Automatic Time-To-Live (TTL) expiration & LRU pruning
 """
 
+import concurrent.futures
 import hashlib
 import json
 import os
 import sqlite3
+import threading
 import time
 import tempfile
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 CACHE_DB_PATH = Path.home() / ".convergent_cache.sqlite"
 # Also support legacy .db name -> migrate / check both
@@ -38,7 +40,11 @@ CREATE TABLE IF NOT EXISTS entries (
     out_hash TEXT,
     params_hash TEXT,
     created_at REAL,
-    last_accessed_at REAL
+    last_accessed_at REAL,
+    src_mtime_ns INTEGER,
+    src_ino INTEGER,
+    out_mtime_ns INTEGER,
+    out_ino INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_src_path ON entries(src_path);
 CREATE INDEX IF NOT EXISTS idx_last_accessed ON entries(last_accessed_at);
@@ -48,8 +54,68 @@ CREATE TABLE IF NOT EXISTS cache_meta (
 );
 """
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _STARTUP_PRUNE_INTERVAL_SECONDS = 86400.0
+_RACY_CLEAN_WINDOW_NS = 1_500_000_000  # 1.5 seconds in nanoseconds
+_ENTRY_SELECT_COLS = (
+    "key, src_path, src_hash, src_mtime, src_size, "
+    "out_path, out_mtime, out_size, out_hash, params_hash, "
+    "created_at, last_accessed_at, "
+    "src_mtime_ns, src_ino, out_mtime_ns, out_ino"
+)
+
+
+def _is_strict_cache() -> bool:
+    return os.environ.get("CONVERGENT_CACHE_STRICT") == "1"
+
+
+def _can_trust_stat(
+    cur_stat,
+    stored_size: Optional[int],
+    stored_mtime_ns: Optional[int],
+    stored_ino: Optional[int],
+    now_ns: int,
+    strict: bool,
+) -> bool:
+    """
+    Git-style racy-clean check: trust (size, mtime_ns, ino) without re-hashing
+    only when all three match AND the file's mtime_ns is at least 1.5s older than
+    now_ns (ruling out same-tick/same-second in-place rewrites).
+    """
+    if strict:
+        return False
+    if stored_size is None or stored_mtime_ns is None or stored_ino is None:
+        return False
+    if (
+        cur_stat.st_size != stored_size
+        or cur_stat.st_mtime_ns != stored_mtime_ns
+        or cur_stat.st_ino != stored_ino
+    ):
+        return False
+    if now_ns - cur_stat.st_mtime_ns < _RACY_CLEAN_WINDOW_NS:
+        return False
+    return True
+
+
+def _row_to_entry(row) -> Dict:
+    return {
+        "key": row[0],
+        "src_path": row[1],
+        "src_hash": row[2],
+        "src_mtime": row[3],
+        "src_size": row[4],
+        "out_path": row[5],
+        "out_mtime": row[6],
+        "out_size": row[7],
+        "out_hash": row[8],
+        "params_hash": row[9],
+        "created_at": row[10],
+        "last_accessed_at": row[11] if len(row) > 11 and row[11] is not None else row[10],
+        "src_mtime_ns": row[12] if len(row) > 12 else None,
+        "src_ino": row[13] if len(row) > 13 else None,
+        "out_mtime_ns": row[14] if len(row) > 14 else None,
+        "out_ino": row[15] if len(row) > 15 else None,
+    }
 
 
 def _blake2b_hex(data: bytes, digest_size: int = 16) -> str:
@@ -156,11 +222,15 @@ class CacheManager:
         try:
             self.conn = sqlite3.connect(str(self.db_path))
             self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute("PRAGMA synchronous=NORMAL;")
         except (sqlite3.OperationalError, PermissionError):
             self.db_path = Path(tempfile.gettempdir()) / ".convergent_cache.sqlite"
             self.conn = sqlite3.connect(str(self.db_path))
             self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute("PRAGMA synchronous=NORMAL;")
         self.conn.executescript(_SCHEMA)
+        self._recent_src_fingerprints: Dict[str, Tuple[str, float, int, int, int]] = {}
+        self._fp_lock = threading.Lock()
 
         try:
             version = self.conn.execute("PRAGMA user_version;").fetchone()[0]
@@ -176,6 +246,10 @@ class CacheManager:
                 ("out_size", "INTEGER"),
                 ("last_accessed_at", "REAL"),
                 ("out_hash", "TEXT"),
+                ("src_mtime_ns", "INTEGER"),
+                ("src_ino", "INTEGER"),
+                ("out_mtime_ns", "INTEGER"),
+                ("out_ino", "INTEGER"),
             ):
                 if col_name not in existing_cols:
                     try:
@@ -200,6 +274,13 @@ class CacheManager:
                     (str(now),),
                 )
                 self.conn.commit()
+        except Exception:
+            pass
+
+    def flush(self):
+        """Commits any pending un-committed SQLite writes."""
+        try:
+            self.conn.commit()
         except Exception:
             pass
 
@@ -231,113 +312,250 @@ class CacheManager:
         try:
             cur = self.conn.cursor()
             cur.execute(
-                "SELECT key, src_path, src_hash, src_mtime, src_size, out_path, out_mtime, out_size, out_hash, params_hash, created_at, last_accessed_at FROM entries WHERE key=?",
+                f"SELECT {_ENTRY_SELECT_COLS} FROM entries WHERE key=?",
                 (key,),
             )
             row = cur.fetchone()
             if row:
-                return {
-                    "key": row[0],
-                    "src_path": row[1],
-                    "src_hash": row[2],
-                    "src_mtime": row[3],
-                    "src_size": row[4],
-                    "out_path": row[5],
-                    "out_mtime": row[6],
-                    "out_size": row[7],
-                    "out_hash": row[8],
-                    "params_hash": row[9],
-                    "created_at": row[10],
-                    "last_accessed_at": row[11] if len(row) > 11 and row[11] is not None else row[10],
-                }
+                return _row_to_entry(row)
         except Exception:
             pass
         return None
 
-    def is_cached_valid(self, src_path: Path, out_path: Path, params: Dict) -> Tuple[bool, str]:
+    def _get_entries_batch(self, keys: Sequence[str]) -> Dict[str, Dict]:
+        """Fetches multiple cache entries in chunked IN (...) queries."""
+        found: Dict[str, Dict] = {}
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return found
+        chunk_size = 500
+        try:
+            cur = self.conn.cursor()
+            for i in range(0, len(unique_keys), chunk_size):
+                chunk = unique_keys[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cur.execute(
+                    f"SELECT {_ENTRY_SELECT_COLS} FROM entries WHERE key IN ({placeholders})",
+                    chunk,
+                )
+                for row in cur.fetchall():
+                    entry = _row_to_entry(row)
+                    found[entry["key"]] = entry
+        except Exception:
+            pass
+        return found
+
+    def _remember_src_fingerprint(self, src_path: Path, src_hash: str, src_mtime: float, src_size: int, src_mtime_ns: int, src_ino: int):
+        try:
+            resolved = str(src_path.resolve())
+        except Exception:
+            resolved = str(src_path)
+        with self._fp_lock:
+            self._recent_src_fingerprints[resolved] = (src_hash, src_mtime, src_size, src_mtime_ns, src_ino)
+
+    def _lookup_recent_src_fingerprint(self, src_path: Path, cur_stat) -> Optional[Tuple[str, float, int]]:
+        try:
+            resolved = str(src_path.resolve())
+        except Exception:
+            resolved = str(src_path)
+        with self._fp_lock:
+            rec = self._recent_src_fingerprints.get(resolved)
+        if rec is None:
+            return None
+        r_hash, r_mtime, r_size, r_mtime_ns, r_ino = rec
+        if cur_stat.st_size == r_size and cur_stat.st_mtime_ns == r_mtime_ns and cur_stat.st_ino == r_ino:
+            return r_hash, r_mtime, r_size
+        return None
+
+    def _validate_entry_fs(
+        self,
+        entry: Optional[Dict],
+        src_path: Path,
+        out_path: Path,
+        now: float,
+        now_ns: int,
+        strict: bool,
+    ) -> Tuple[bool, str, bool]:
         """
-        Checks if cache entry is valid.
-        Returns (is_valid, reason_or_hash_preview)
-        - Valid if: entry exists, not expired by TTL, src mtime/size matches (or hash matches), and out_path exists.
-        - Updates last_accessed_at timestamp on valid cache hit.
+        Pure filesystem + metadata validation for a cache entry (no SQLite writes,
+        safe to execute concurrently in worker threads).
+        Returns (is_valid, reason_or_hash_preview, is_expired).
         """
-        key = make_cache_key(src_path, params)
-        entry = self._get_entry(key)
         if not entry:
-            return False, "miss"
+            return False, "miss", False
 
         if self.ttl_days > 0:
             access_time = entry.get("last_accessed_at") or entry.get("created_at") or 0.0
-            if time.time() - access_time > self.ttl_days * 86400:
-                self.delete_entry(key)
-                return False, "expired"
+            if now - access_time > self.ttl_days * 86400:
+                return False, "expired", True
 
         if entry.get("out_path"):
             try:
                 if Path(entry["out_path"]).resolve() != out_path.resolve():
-                    return False, "output path mismatch"
+                    return False, "output path mismatch", False
             except Exception:
-                return False, "output path mismatch"
+                return False, "output path mismatch", False
 
         # Check output existence (file or dir for PDF->images)
         try:
             if not out_path.exists():
-                return False, "output missing"
+                return False, "output missing", False
         except Exception:
-            return False, "output missing"
+            return False, "output missing", False
 
         # Check output file/dir size and content integrity
         try:
             if out_path.is_file():
                 cur_out_stat = out_path.stat()
                 if cur_out_stat.st_size == 0:
-                    return False, "output empty"
+                    return False, "output empty", False
                 if entry.get("out_size") is not None and entry["out_size"] > 0:
                     if cur_out_stat.st_size != entry["out_size"]:
-                        return False, "output size mismatch"
+                        return False, "output size mismatch", False
                 if cur_out_stat.st_size > PARTIAL_THRESHOLD and entry.get("out_mtime") is not None:
                     if abs(cur_out_stat.st_mtime - entry["out_mtime"]) >= 0.001:
-                        return False, "output mtime changed"
+                        return False, "output mtime changed", False
                 if entry.get("out_hash"):
-                    cur_out_hash, _, _ = get_file_fingerprint(out_path)
-                    if cur_out_hash != entry["out_hash"]:
-                        return False, "output content modified"
+                    if not _can_trust_stat(
+                        cur_out_stat,
+                        entry.get("out_size"),
+                        entry.get("out_mtime_ns"),
+                        entry.get("out_ino"),
+                        now_ns,
+                        strict,
+                    ):
+                        cur_out_hash, _, _ = get_file_fingerprint(out_path)
+                        if cur_out_hash != entry["out_hash"]:
+                            return False, "output content modified", False
                 elif entry.get("out_mtime") is not None:
                     if abs(cur_out_stat.st_mtime - entry["out_mtime"]) >= 0.001:
-                        return False, "output mtime changed"
+                        return False, "output mtime changed", False
             elif out_path.is_dir():
                 dir_items = [f for f in out_path.iterdir() if f.is_file()]
                 if not dir_items:
-                    return False, "output empty dir"
+                    return False, "output empty dir", False
                 if entry.get("out_size") is not None and entry["out_size"] > 0:
                     if len(dir_items) != entry["out_size"]:
-                        return False, "output item count mismatch"
+                        return False, "output item count mismatch", False
                 if entry.get("out_hash"):
                     manifest = sorted(f"{f.name}:{f.stat().st_size}:{int(f.stat().st_mtime_ns)}" for f in dir_items)
                     cur_dir_hash = _blake2b_hex(";".join(manifest).encode("utf-8"), digest_size=16)
                     if cur_dir_hash != entry["out_hash"]:
-                        return False, "output content modified"
+                        return False, "output content modified", False
         except Exception:
-            return False, "output stat failed"
+            return False, "output stat failed", False
+
+        try:
+            cur_src_stat = src_path.stat()
+        except Exception:
+            return False, "hash fail", False
+
+        if entry.get("src_hash") and _can_trust_stat(
+            cur_src_stat,
+            entry.get("src_size"),
+            entry.get("src_mtime_ns"),
+            entry.get("src_ino"),
+            now_ns,
+            strict,
+        ):
+            cur_hash = entry["src_hash"]
+            self._remember_src_fingerprint(
+                src_path, cur_hash, cur_src_stat.st_mtime, cur_src_stat.st_size,
+                cur_src_stat.st_mtime_ns, cur_src_stat.st_ino,
+            )
+            return True, f"blake2b:{cur_hash[:8]}...", False
 
         cur_hash, cur_mtime, cur_size = get_file_fingerprint(src_path)
         if not cur_hash:
-            return False, "hash fail"
+            return False, "hash fail", False
+        self._remember_src_fingerprint(
+            src_path, cur_hash, cur_mtime, cur_size,
+            cur_src_stat.st_mtime_ns, cur_src_stat.st_ino,
+        )
 
         if cur_size > PARTIAL_THRESHOLD and entry.get("src_mtime") is not None:
             if abs(entry["src_mtime"] - cur_mtime) >= 0.001:
-                return False, "mtime changed"
+                return False, "mtime changed", False
 
         if entry.get("src_hash"):
             if cur_hash != entry["src_hash"]:
-                return False, "hash mismatch"
+                return False, "hash mismatch", False
         elif entry.get("src_mtime") is not None and entry.get("src_size") is not None:
             if abs(entry["src_mtime"] - cur_mtime) >= 0.001 or entry["src_size"] != cur_size:
-                return False, "mtime or size changed"
+                return False, "mtime or size changed", False
 
-        self._touch_access(key)
-        hash_preview = cur_hash[:8]
-        return True, f"blake2b:{hash_preview}..."
+        return True, f"blake2b:{cur_hash[:8]}...", False
+
+    def is_cached_valid(self, src_path: Path, out_path: Path, params: Dict) -> Tuple[bool, str]:
+        """
+        Checks if cache entry is valid.
+        Returns (is_valid, reason_or_hash_preview)
+        - Valid if: entry exists, not expired by TTL, src mtime/size matches (or hash matches), and out_path exists.
+        - Uses a git-style racy-clean fast path when (size, mtime_ns, ino) match and mtime_ns is >= 1.5s old.
+        - Updates last_accessed_at timestamp on valid cache hit.
+        """
+        key = make_cache_key(src_path, params)
+        entry = self._get_entry(key)
+        now = time.time()
+        now_ns = time.time_ns()
+        strict = _is_strict_cache()
+        is_valid, reason, is_expired = self._validate_entry_fs(entry, src_path, out_path, now, now_ns, strict)
+        if is_expired:
+            self.delete_entry(key)
+            return False, "expired"
+        if is_valid:
+            self._touch_access(key)
+        return is_valid, reason
+
+    def check_batch(
+        self,
+        file_out_pairs: Sequence[Tuple[Path, Path]],
+        params: Dict,
+    ) -> List[Tuple[Path, Path, bool, str]]:
+        """
+        Batch-checks cache validity for a list of (src_path, out_path) pairs:
+        - Chunked SQLite IN (...) lookup
+        - Parallel filesystem stat/hash validation when checking many files
+        - Single batched SQLite UPDATE/DELETE + commit
+        Returns list of (src_path, out_path, is_valid, reason) in input order.
+        """
+        if not file_out_pairs:
+            return []
+
+        items = [(src, out, make_cache_key(src, params)) for src, out in file_out_pairs]
+        entries_by_key = self._get_entries_batch([k for _, _, k in items])
+
+        now = time.time()
+        now_ns = time.time_ns()
+        strict = _is_strict_cache()
+
+        def _check_one(item):
+            src, out, key = item
+            entry = entries_by_key.get(key)
+            is_valid, reason, is_expired = self._validate_entry_fs(entry, src, out, now, now_ns, strict)
+            return src, out, key, is_valid, reason, is_expired
+
+        if len(items) > 8:
+            workers = min(8, os.cpu_count() or 4, len(items))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                checked = list(executor.map(_check_one, items))
+        else:
+            checked = [_check_one(item) for item in items]
+
+        expired_keys = [(key,) for _, _, key, _, _, is_expired in checked if is_expired]
+        hit_keys = [(now, key) for _, _, key, is_valid, _, _ in checked if is_valid]
+
+        if expired_keys or hit_keys:
+            try:
+                if expired_keys:
+                    self.conn.executemany("DELETE FROM entries WHERE key=?", expired_keys)
+                if hit_keys:
+                    self.conn.executemany("UPDATE entries SET last_accessed_at = ? WHERE key = ?", hit_keys)
+                self.conn.commit()
+            except Exception:
+                pass
+
+        return [(src, out, is_valid, reason) for src, out, _, is_valid, reason, _ in checked]
 
     def _touch_access(self, key: str):
         """Update last_accessed_at on cache hit."""
@@ -355,9 +573,13 @@ class CacheManager:
             new_str = str(new_out_path.resolve())
             new_mtime = time.time()
             new_size = None
+            new_mtime_ns = None
+            new_ino = None
             if new_out_path.exists():
                 stat = new_out_path.stat()
                 new_mtime = stat.st_mtime
+                new_mtime_ns = stat.st_mtime_ns
+                new_ino = stat.st_ino
                 if new_out_path.is_file():
                     new_size = stat.st_size
                     new_hash, _, _ = get_file_fingerprint(new_out_path)
@@ -373,21 +595,53 @@ class CacheManager:
                 new_hash = None
 
             self.conn.execute(
-                "UPDATE entries SET out_path = ?, out_mtime = ?, out_size = ?, out_hash = ? WHERE out_path = ?",
-                (new_str, new_mtime, new_size, new_hash, old_str),
+                "UPDATE entries SET out_path = ?, out_mtime = ?, out_size = ?, out_hash = ?, out_mtime_ns = ?, out_ino = ? WHERE out_path = ?",
+                (new_str, new_mtime, new_size, new_hash, new_mtime_ns, new_ino, old_str),
             )
             self.conn.commit()
         except Exception:
             pass
 
-    def save(self, src_path: Path, out_path: Path, params: Dict):
+    def save(
+        self,
+        src_path: Path,
+        out_path: Path,
+        params: Dict,
+        *,
+        commit: bool = True,
+        src_fingerprint: Optional[Tuple[str, float, int]] = None,
+    ):
         try:
-            src_hash, src_mtime, src_size = get_file_fingerprint(src_path)
+            try:
+                src_stat = src_path.stat()
+                src_mtime_ns = src_stat.st_mtime_ns
+                src_ino = src_stat.st_ino
+            except Exception:
+                src_stat = None
+                src_mtime_ns = None
+                src_ino = None
+
+            if src_fingerprint is not None and src_fingerprint[0]:
+                src_hash, src_mtime, src_size = src_fingerprint
+            elif src_stat is not None:
+                cached_fp = self._lookup_recent_src_fingerprint(src_path, src_stat)
+                if cached_fp is not None:
+                    src_hash, src_mtime, src_size = cached_fp
+                else:
+                    src_hash, src_mtime, src_size = get_file_fingerprint(src_path)
+            else:
+                src_hash, src_mtime, src_size = get_file_fingerprint(src_path)
+
             if not src_hash:
                 return
+            if src_stat is not None:
+                self._remember_src_fingerprint(src_path, src_hash, src_mtime, src_size, src_mtime_ns, src_ino)
+
             try:
                 out_stat = out_path.stat()
                 out_mtime = out_stat.st_mtime
+                out_mtime_ns = out_stat.st_mtime_ns
+                out_ino = out_stat.st_ino
                 if out_path.is_file():
                     out_size = out_stat.st_size
                     out_hash, _, _ = get_file_fingerprint(out_path)
@@ -401,6 +655,8 @@ class CacheManager:
                     out_hash = None
             except Exception:
                 out_mtime = time.time()
+                out_mtime_ns = None
+                out_ino = None
                 out_size = None
                 out_hash = None
 
@@ -419,12 +675,18 @@ class CacheManager:
             self.conn.execute(
                 """
                 INSERT OR REPLACE INTO entries
-                (key, src_path, src_hash, src_mtime, src_size, out_path, out_mtime, out_size, out_hash, params_hash, created_at, last_accessed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (key, src_path, src_hash, src_mtime, src_size, out_path, out_mtime, out_size, out_hash, params_hash, created_at, last_accessed_at, src_mtime_ns, src_ino, out_mtime_ns, out_ino)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (key, resolved_src, src_hash, src_mtime, src_size, resolved_out, out_mtime, out_size, out_hash, params_hash, now, now),
+                (
+                    key, resolved_src, src_hash, src_mtime, src_size,
+                    resolved_out, out_mtime, out_size, out_hash,
+                    params_hash, now, now,
+                    src_mtime_ns, src_ino, out_mtime_ns, out_ino,
+                ),
             )
-            self.conn.commit()
+            if commit:
+                self.conn.commit()
         except Exception:
             pass
 

@@ -5,7 +5,7 @@ import sys
 import threading
 import uuid
 from pathlib import Path
-from customs.run_command import run_command, is_current_request_cancelled
+from customs.run_command import run_command, is_current_request_cancelled, which_cached
 
 def required_dependencies(source_format, target_format, md_pdf_mode=None, **options):
     if source_format == "MD":
@@ -23,17 +23,17 @@ def required_dependencies(source_format, target_format, md_pdf_mode=None, **opti
                 return []
             if _get_soffice_path():
                 return []
-            if shutil.which("pandoc") and (shutil.which("typst") or shutil.which("pdflatex")):
+            if which_cached("pandoc", shutil.which) and (which_cached("typst", shutil.which) or which_cached("pdflatex", shutil.which)):
                 return []
             return ["pandoc", "typst"]
         if target_format == "MD":
             return []
-        return [] if _get_soffice_path() and not shutil.which("pandoc") else ["pandoc"]
+        return [] if _get_soffice_path() and not which_cached("pandoc", shutil.which) else ["pandoc"]
     if target_format == "PDF" or source_format == "PPTX":
         if _get_soffice_path():
             return []
         return ["libreoffice"]
-    return [] if _get_soffice_path() and not shutil.which("pandoc") else ["pandoc"]
+    return [] if _get_soffice_path() and not which_cached("pandoc", shutil.which) else ["pandoc"]
 
 
 def convert_with_temp_files(source, output, run_conv_fn):
@@ -77,7 +77,7 @@ def _get_soffice_path():
         app_path = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
         if Path(app_path).exists():
             return app_path
-    return shutil.which("soffice") or shutil.which("libreoffice")
+    return which_cached("soffice", shutil.which) or which_cached("libreoffice", shutil.which)
 
 def _run_libreoffice(temp_src, temp_out, convert_to, cwd=None, retries=1):
     """
@@ -298,7 +298,7 @@ def _get_chrome_path():
     for c in candidates:
         if Path(c).exists():
             return c
-    return shutil.which("chromium") or shutil.which("google-chrome") or shutil.which("chrome")
+    return which_cached("chromium", shutil.which) or which_cached("google-chrome", shutil.which) or which_cached("chrome", shutil.which)
 
 def convert_html(source, target_ext, **kwargs):
     target_ext = target_ext.upper()

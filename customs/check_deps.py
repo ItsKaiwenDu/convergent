@@ -9,6 +9,7 @@ import importlib.util
 from pathlib import Path
 
 from customs.console import console, get_char
+from customs.run_command import which_cached, clear_which_cache
 
 def get_command_output(cmd):
     try:
@@ -35,7 +36,7 @@ def get_libreoffice_version():
             soffice_path = app_path
             
     if not soffice_path:
-        soffice_path = shutil.which("soffice") or shutil.which("libreoffice")
+        soffice_path = which_cached("soffice", shutil.which) or which_cached("libreoffice", shutil.which)
         
     if soffice_path:
         output = get_command_output([soffice_path, "--version"])
@@ -53,7 +54,7 @@ def get_whisper_version():
         "whisper",
     ]
     for cand in candidates:
-        if shutil.which(cand):
+        if which_cached(cand, shutil.which):
             return "Found"
     for p in ["/opt/homebrew/bin/whisper-cli", "/opt/homebrew/bin/whisper-cpp", "/usr/local/bin/whisper-cli"]:
         if os.path.exists(p) and os.access(p, os.X_OK):
@@ -109,8 +110,8 @@ def dependency_available(name):
             return True
     commands = DEPENDENCIES[name][1]
     if name == "ffmpeg":
-        return all(shutil.which(command) for command in commands)
-    return any(shutil.which(command) for command in commands)
+        return all(which_cached(command, shutil.which) for command in commands)
+    return any(which_cached(command, shutil.which) for command in commands)
 
 
 def install_command(name, interactive=False):
@@ -118,7 +119,7 @@ def install_command(name, interactive=False):
         return [sys.executable, "-m", "pip", "install", "mcp>=1.0.0,<2.0.0"]
     managers = ("brew",) if sys.platform == "darwin" else ("apt", "dnf", "pacman")
     for manager in managers:
-        executable = shutil.which(manager)
+        executable = which_cached(manager, shutil.which)
         if not executable:
             continue
         package = PACKAGES[manager].get(name)
@@ -170,6 +171,7 @@ def ensure_dependencies(names, interactive=False, install=False):
         try:
             result = subprocess.run(command, stdin=None if interactive else subprocess.DEVNULL,
                                     stdout=sys.stderr, stderr=sys.stderr)
+            clear_which_cache()
             if result.returncode or not dependency_available(name):
                 raise MissingDependencyError(f"Could not install {label}. Check installer output and retry: {hint}")
         except (OSError, MissingDependencyError) as exc:

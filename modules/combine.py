@@ -1,13 +1,17 @@
+import concurrent.futures
+import contextvars
+import json
 import os
 import re
+import threading
 import uuid
 import shutil
 import subprocess
 from pathlib import Path
 from customs.file_process import get_convergent_tmp_dir, is_ignored_system_file
 from customs.console import console, get_input, get_char, prompt_paths, clean_paths, prompt_destination, flush_stdin
-from customs.run_command import run_command, send_to_trash
-from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts
+from customs.run_command import run_command, send_to_trash, which_cached
+from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
 
 def required_dependencies(kind):
     if kind in ("docx", "pptx"):
@@ -64,16 +68,26 @@ def natural_sort_key(path):
     name = path.name if hasattr(path, "name") else str(path)
     return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', name)]
 
+def _map_ordered(fn, items, max_workers=8):
+    """Maps fn over items in parallel (when len(items) > 1), preserving input order."""
+    items_list = list(items)
+    if len(items_list) <= 1:
+        return [fn(x) for x in items_list]
+    workers = min(max_workers, os.cpu_count() or 4, len(items_list))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        return list(executor.map(fn, items_list))
+
+
 def get_pdf_page_count(path):
     try:
-        if shutil.which("mdls"):
+        if which_cached("mdls", shutil.which):
             try:
                 result = subprocess.run(["mdls", "-name", "kMDItemNumberOfPages", "-raw", str(path)], capture_output=True, text=True)
                 if result.returncode == 0 and result.stdout.strip() and result.stdout.strip() != "(null)":
                     return int(result.stdout.strip())
             except FileNotFoundError:
                 pass
-        if shutil.which("gs"):
+        if which_cached("gs", shutil.which):
             resolved_p = Path(path).resolve()
             cmd = ["gs", "-q", "-dNODISPLAY", "-dSAFER", f"--permit-file-read={resolved_p}", "-c", f"({resolved_p}) (r) file runpdfbegin pdfpagecount = quit"]
             result = subprocess.run(cmd, capture_output=True, text=True)
@@ -82,6 +96,52 @@ def get_pdf_page_count(path):
     except Exception:
         pass
     return 0
+
+
+def _probe_video_info(path):
+    """
+    Single-call ffprobe returning video stream info, audio presence, and duration:
+    {"codec", "width", "height", "fps", "pix_fmt", "has_audio", "duration"} or None.
+    """
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,r_frame_rate,pix_fmt",
+            "-of", "json",
+            str(path),
+        ]
+        result = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, text=True)
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        data = json.loads(result.stdout)
+        streams = data.get("streams") or []
+        v_stream = None
+        has_audio = False
+        for st in streams:
+            ctype = (st.get("codec_type") or "").lower()
+            if ctype == "video" and v_stream is None:
+                v_stream = st
+            elif ctype == "audio":
+                has_audio = True
+        if v_stream is None:
+            return None
+        fmt = data.get("format") or {}
+        try:
+            duration = float(fmt["duration"]) if fmt.get("duration") is not None else 0.0
+        except (ValueError, TypeError):
+            duration = 0.0
+        return {
+            "codec": str(v_stream.get("codec_name") or "").strip(),
+            "width": str(v_stream.get("width") if v_stream.get("width") is not None else "").strip(),
+            "height": str(v_stream.get("height") if v_stream.get("height") is not None else "").strip(),
+            "fps": str(v_stream.get("r_frame_rate") or "").strip(),
+            "pix_fmt": str(v_stream.get("pix_fmt") or "").strip(),
+            "has_audio": has_audio,
+            "duration": duration,
+        }
+    except Exception:
+        return None
+
 
 def get_media_duration(path):
     try:
@@ -93,6 +153,7 @@ def get_media_duration(path):
         pass
     return 0.0
 
+
 def has_audio_stream(path):
     try:
         cmd = ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)]
@@ -101,37 +162,24 @@ def has_audio_stream(path):
     except:
         return False
 
+
 def get_video_stream_info(path):
-    try:
-        cmd = [
-            "ffprobe", "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=codec_name,width,height,r_frame_rate,pix_fmt",
-            "-of", "csv=s=,:p=0",
-            str(path)
-        ]
-        result = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, text=True)
-        if result.returncode == 0 and result.stdout.strip():
-            parts = result.stdout.strip().split(",")
-            if len(parts) >= 3:
-                return {
-                    "codec": parts[0].strip(),
-                    "width": parts[1].strip(),
-                    "height": parts[2].strip(),
-                    "fps": parts[3].strip() if len(parts) > 3 else "",
-                    "pix_fmt": parts[4].strip() if len(parts) > 4 else "",
-                    "has_audio": has_audio_stream(path),
-                }
-    except Exception:
-        pass
+    info = _probe_video_info(path)
+    if info is not None:
+        if has_audio_stream is not _ORIG_HAS_AUDIO_STREAM:
+            info["has_audio"] = has_audio_stream(path)
+        return info
     return None
 
-def are_videos_stream_compatible(video_files):
-    if len(video_files) <= 1:
-        return True
+
+_ORIG_GET_MEDIA_DURATION = get_media_duration
+_ORIG_HAS_AUDIO_STREAM = has_audio_stream
+_ORIG_GET_VIDEO_STREAM_INFO = get_video_stream_info
+
+
+def _check_stream_infos_compatible(infos) -> bool:
     first_info = None
-    for vf in video_files:
-        info = get_video_stream_info(vf)
+    for info in infos:
         if not info:
             return False
         if first_info is None:
@@ -146,6 +194,16 @@ def are_videos_stream_compatible(video_files):
             ):
                 return False
     return True
+
+
+def are_videos_stream_compatible(video_files):
+    if len(video_files) <= 1:
+        return True
+    if get_video_stream_info is _ORIG_GET_VIDEO_STREAM_INFO:
+        infos = _map_ordered(get_video_stream_info, video_files)
+    else:
+        infos = [get_video_stream_info(vf) for vf in video_files]
+    return _check_stream_infos_compatible(infos)
 
 def format_seconds(seconds):
     h = int(seconds // 3600)
@@ -296,10 +354,8 @@ def combine_pdfs(paths, output_path=None, interactive=True):
                 return None
 
         console.print("\n[dim]Reading PDF metadata...[/dim]")
-        pdf_details = []
-        for f in pdf_files:
-            pages = get_pdf_page_count(str(f))
-            pdf_details.append({"path": f, "pages": pages})
+        page_counts = _map_ordered(lambda f: get_pdf_page_count(str(f)), pdf_files)
+        pdf_details = [{"path": f, "pages": pages} for f, pages in zip(pdf_files, page_counts)]
 
         while True:
             console.print("\n[bold yellow]Combine: PDF Order Preview[/bold yellow]")
@@ -348,8 +404,8 @@ def combine_pdfs(paths, output_path=None, interactive=True):
                 
                 if new_files:
                     console.print("\n[dim]Reading PDF metadata...[/dim]")
-                    for f in new_files:
-                        pages = get_pdf_page_count(str(f))
+                    new_counts = _map_ordered(lambda f: get_pdf_page_count(str(f)), new_files)
+                    for f, pages in zip(new_files, new_counts):
                         pdf_details.append({"path": f, "pages": pages})
                     console.print(f"[bold green]✓ Added {len(new_files)} file(s).[/bold green]")
                 else:
@@ -412,6 +468,13 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
 
     out_ext = video_files[0].suffix.lower() if video_files else ".mp4"
 
+    probed_video_cache = {}
+    use_combined_probe = (
+        has_audio_stream is _ORIG_HAS_AUDIO_STREAM
+        and get_media_duration is _ORIG_GET_MEDIA_DURATION
+        and get_video_stream_info is _ORIG_GET_VIDEO_STREAM_INFO
+    )
+
     if interactive:
         num_files = len(video_files)
         if num_files > 50:
@@ -423,10 +486,15 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
                 return None
 
         console.print("\n[dim]Reading video metadata...[/dim]")
-        video_details = []
-        for f in video_files:
-            duration = get_media_duration(str(f))
-            video_details.append({"path": f, "duration": duration})
+        if use_combined_probe:
+            probed = _map_ordered(_probe_video_info, video_files)
+            video_details = []
+            for f, info in zip(video_files, probed):
+                probed_video_cache[f] = info
+                video_details.append({"path": f, "duration": info["duration"] if info else 0.0})
+        else:
+            durations = _map_ordered(lambda f: get_media_duration(str(f)), video_files)
+            video_details = [{"path": f, "duration": dur} for f, dur in zip(video_files, durations)]
 
         while True:
             console.print(f"\n[bold yellow]Combine: Video Order Preview[/bold yellow]")
@@ -475,9 +543,15 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
                 
                 if new_files:
                     console.print("\n[dim]Reading video metadata...[/dim]")
-                    for f in new_files:
-                        duration = get_media_duration(str(f))
-                        video_details.append({"path": f, "duration": duration})
+                    if use_combined_probe:
+                        new_probed = _map_ordered(_probe_video_info, new_files)
+                        for f, info in zip(new_files, new_probed):
+                            probed_video_cache[f] = info
+                            video_details.append({"path": f, "duration": info["duration"] if info else 0.0})
+                    else:
+                        new_durs = _map_ordered(lambda f: get_media_duration(str(f)), new_files)
+                        for f, dur in zip(new_files, new_durs):
+                            video_details.append({"path": f, "duration": dur})
                     console.print(f"[bold green]✓ Added {len(new_files)} file(s).[/bold green]")
                 else:
                     console.print("[bold red]No video files found to add.[/bold red]")
@@ -510,11 +584,27 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
         audio_codec = "libopus" if target_ext == "WEBM" else "aac"
 
         audio_cache = {}
+        duration_cache = {}
+        if use_combined_probe:
+            missing_probe = [vf for vf in video_files if vf not in probed_video_cache]
+            if missing_probe:
+                for vf, info in zip(missing_probe, _map_ordered(_probe_video_info, missing_probe)):
+                    probed_video_cache[vf] = info
+            for vf in video_files:
+                info = probed_video_cache.get(vf)
+                if info is not None:
+                    audio_cache[vf] = info["has_audio"]
+                    duration_cache[vf] = info["duration"]
 
         def _cached_has_audio(vf):
             if vf not in audio_cache:
                 audio_cache[vf] = has_audio_stream(vf)
             return audio_cache[vf]
+
+        def _cached_duration(vf):
+            if vf not in duration_cache:
+                duration_cache[vf] = get_media_duration(str(vf))
+            return duration_cache[vf]
 
         any_audio = any(_cached_has_audio(vf) for vf in video_files)
 
@@ -533,7 +623,7 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
                     if _cached_has_audio(vf):
                         filter_chains.append(f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{idx}]")
                     else:
-                        dur = get_media_duration(str(vf))
+                        dur = _cached_duration(vf)
                         dur_val = max(dur, 0.1)
                         filter_chains.append(f"anullsrc=channel_layout=stereo:sample_rate=44100:d={dur_val:.3f}[a{idx}]")
                     concat_inputs.append(f"[v{idx}][a{idx}]")
@@ -567,7 +657,16 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
             return run_command(fallback_cmd)
         return ok, err
 
-    is_mixed_video = (len({vf.suffix.lower() for vf in video_files}) > 1) or not are_videos_stream_compatible(video_files)
+    if len({vf.suffix.lower() for vf in video_files}) > 1:
+        is_mixed_video = True
+    elif use_combined_probe and len(video_files) > 1:
+        missing_probe = [vf for vf in video_files if vf not in probed_video_cache]
+        if missing_probe:
+            for vf, info in zip(missing_probe, _map_ordered(_probe_video_info, missing_probe)):
+                probed_video_cache[vf] = info
+        is_mixed_video = not _check_stream_infos_compatible([probed_video_cache.get(vf) for vf in video_files])
+    else:
+        is_mixed_video = not are_videos_stream_compatible(video_files)
     temp_txt_path = get_convergent_tmp_dir() / f"temp_ffmpeg_concat_{uuid.uuid4().hex[:8]}.txt"
     try:
         with open(temp_txt_path, "w", encoding="utf-8") as f:
@@ -642,10 +741,8 @@ def combine_audios(paths, output_path=None, interactive=True):
                 return None
 
         console.print("\n[dim]Reading audio metadata...[/dim]")
-        audio_details = []
-        for f in audio_files:
-            duration = get_media_duration(str(f))
-            audio_details.append({"path": f, "duration": duration})
+        audio_durs = _map_ordered(lambda f: get_media_duration(str(f)), audio_files)
+        audio_details = [{"path": f, "duration": duration} for f, duration in zip(audio_files, audio_durs)]
 
         while True:
             console.print(f"\n[bold yellow]Combine: Audio Order Preview[/bold yellow]")
@@ -776,10 +873,8 @@ def combine_gifs(paths, output_path=None, interactive=True):
                 return None
 
         console.print("\n[dim]Reading GIF metadata...[/dim]")
-        gif_details = []
-        for f in gif_files:
-            duration = get_media_duration(str(f))
-            gif_details.append({"path": f, "duration": duration})
+        gif_durs = _map_ordered(lambda f: get_media_duration(str(f)), gif_files)
+        gif_details = [{"path": f, "duration": duration} for f, duration in zip(gif_files, gif_durs)]
 
         while True:
             console.print("\n[bold yellow]Combine: GIF Order Preview[/bold yellow]")
@@ -889,43 +984,62 @@ def combine_office(paths, file_type, output_path=None, interactive=True):
     tmp_dir = get_convergent_tmp_dir()
 
     temp_files_to_clean = []
+    temp_clean_lock = threading.Lock()
     pdf_details = []
 
     try:
         if interactive:
             console.print(f"[dim]Converting {file_type.upper()} files to temporary PDFs...[/dim]")
-        
-        for idx, f in enumerate(office_files, 1):
+
+        def _convert_one_office(item):
+            idx, f = item
             unique_id = uuid.uuid4().hex
             temp_office = tmp_dir / f"combine_{unique_id}_{idx}.{file_type}"
             shutil.copy2(f, temp_office)
-            temp_files_to_clean.append(temp_office)
-            
+            with temp_clean_lock:
+                temp_files_to_clean.append(temp_office)
+
             temp_pdf = tmp_dir / f"combine_{unique_id}_{idx}.pdf"
             success, err = convert_office(temp_office, "PDF")
             if not success:
-                if interactive:
-                    console.print(f"[bold red]Failed to convert {f.name} to PDF: {err}[/bold red]")
-                return None
-            
+                return None, (f.name, f"Failed to convert {f.name} to PDF: {err}")
+
             expected_pdf = temp_office.with_suffix(".pdf")
             if expected_pdf.exists():
                 if expected_pdf != temp_pdf:
                     shutil.move(str(expected_pdf), str(temp_pdf))
-            
+
             if not temp_pdf.exists():
-                if interactive:
-                    console.print(f"[bold red]Failed to produce PDF for {f.name}[/bold red]")
-                return None
-                
-            temp_files_to_clean.append(temp_pdf)
-            
-            pages = get_pdf_page_count(str(temp_pdf))
-            pdf_details.append({
+                return None, (f.name, f"Failed to produce PDF for {f.name}")
+
+            with temp_clean_lock:
+                temp_files_to_clean.append(temp_pdf)
+
+            pages = get_pdf_page_count(str(temp_pdf)) if interactive else 0
+            return {
                 "temp_pdf": temp_pdf,
                 "original_name": f.name,
-                "pages": pages
-            })
+                "pages": pages,
+            }, None
+
+        indexed_files = list(enumerate(office_files, 1))
+        if len(indexed_files) > 1:
+            workers = get_optimal_workers(len(indexed_files))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                futs = []
+                for item in indexed_files:
+                    ctx = contextvars.copy_context()
+                    futs.append(executor.submit(ctx.run, _convert_one_office, item))
+                conv_results = [fut.result() for fut in futs]
+        else:
+            conv_results = [_convert_one_office(item) for item in indexed_files]
+
+        for detail, err_info in conv_results:
+            if err_info is not None:
+                if interactive:
+                    console.print(f"[bold red]{err_info[1]}[/bold red]")
+                return None
+            pdf_details.append(detail)
             
         if interactive:
             while True:

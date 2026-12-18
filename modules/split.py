@@ -5,12 +5,21 @@ import uuid
 import shutil
 import tempfile
 import subprocess
+import concurrent.futures
 from pathlib import Path
 import contextvars
 from typing import List, Dict, Any, Optional
 from customs.console import console, get_input, get_char
-from customs.run_command import run_command, send_to_trash, is_current_request_cancelled
-from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts
+from customs.run_command import (
+    CURRENT_CHILD_THREADS,
+    apply_ffmpeg_thread_limit,
+    compute_child_thread_limit,
+    is_current_request_cancelled,
+    run_command,
+    send_to_trash,
+    which_cached,
+)
+from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
 
 CURRENT_SPLIT_FAILED_PARTS: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar("CURRENT_SPLIT_FAILED_PARTS", default=None)
 LAST_SPLIT_FAILED_PARTS = []
@@ -55,16 +64,110 @@ def required_dependencies(kind):
     return ["ghostscript"] if kind == "pdf" else ["ffmpeg"]
 
 
+def _run_split_tasks_parallel(
+    tasks,
+    *,
+    interactive: bool = False,
+    is_gpu_heavy: bool = False,
+    default_error: str = "Failed to generate segment",
+) -> bool:
+    """
+    Runs split part tasks concurrently (when len(tasks) > 1), preserving
+    deterministic part order for record_split_generated_file / failed_parts
+    and respecting request cancellation and child thread limits.
+
+    Each task is a tuple: (part_idx, display_label, run_fn, out_file).
+    Returns True if at least one part succeeded.
+    """
+    if not tasks:
+        record_split_failed_parts([])
+        return False
+
+    any_success = False
+    failed_parts: List[Dict[str, Any]] = []
+
+    if len(tasks) == 1:
+        part_idx, label, run_fn, out_file = tasks[0]
+        if not is_current_request_cancelled():
+            success, err = run_fn()
+            if success and out_file.exists():
+                record_split_generated_file(out_file)
+                if interactive:
+                    console.print(f" [bold green]✓[/bold green] {label}: [bold green]DONE[/bold green]")
+                any_success = True
+            else:
+                failed_parts.append({"part": part_idx, "error": err or default_error})
+                if interactive:
+                    console.print(f" [bold red]✗[/bold red] {label}: [bold red]FAILED[/bold red]")
+        record_split_failed_parts(failed_parts)
+        return any_success
+
+    workers = get_optimal_workers(len(tasks), is_gpu_heavy=is_gpu_heavy)
+    parent_cap = CURRENT_CHILD_THREADS.get()
+    local_cap = compute_child_thread_limit(workers)
+    if parent_cap is not None and local_cap is not None:
+        effective_cap = min(parent_cap, local_cap)
+    else:
+        effective_cap = local_cap if local_cap is not None else parent_cap
+
+    def _run_one(fn):
+        if is_current_request_cancelled():
+            return False, "Operation cancelled.", True
+        ok, err = fn()
+        return ok, err, False
+
+    results_by_pos: Dict[int, Any] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        future_to_pos = {}
+        for pos, (_part_idx, _label, run_fn, _out_file) in enumerate(tasks):
+            if is_current_request_cancelled():
+                break
+            ctx = contextvars.copy_context()
+            if effective_cap is not None:
+                ctx.run(CURRENT_CHILD_THREADS.set, effective_cap)
+            fut = executor.submit(ctx.run, _run_one, run_fn)
+            future_to_pos[fut] = pos
+
+        for fut in concurrent.futures.as_completed(future_to_pos):
+            pos = future_to_pos[fut]
+            try:
+                results_by_pos[pos] = fut.result()
+            except Exception as exc:
+                results_by_pos[pos] = (False, str(exc), False)
+            if is_current_request_cancelled():
+                for rem in future_to_pos:
+                    rem.cancel()
+
+    for pos, (part_idx, label, _run_fn, out_file) in enumerate(tasks):
+        if pos not in results_by_pos:
+            continue
+        success, err, skipped_cancelled = results_by_pos[pos]
+        if skipped_cancelled:
+            continue
+        if success and out_file.exists():
+            record_split_generated_file(out_file)
+            if interactive:
+                console.print(f" [bold green]✓[/bold green] {label}: [bold green]DONE[/bold green]")
+            any_success = True
+        else:
+            failed_parts.append({"part": part_idx, "error": err or default_error})
+            if interactive:
+                console.print(f" [bold red]✗[/bold red] {label}: [bold red]FAILED[/bold red]")
+
+    record_split_failed_parts(failed_parts)
+    return any_success
+
+
 def get_pdf_page_count(path):
     try:
-        if shutil.which("mdls"):
+        if which_cached("mdls", shutil.which):
             try:
                 result = subprocess.run(["mdls", "-name", "kMDItemNumberOfPages", "-raw", str(path)], capture_output=True, text=True)
                 if result.returncode == 0 and result.stdout.strip() and result.stdout.strip() != "(null)":
                     return int(result.stdout.strip())
             except FileNotFoundError:
                 pass
-        if shutil.which("gs"):
+        if which_cached("gs", shutil.which):
             resolved_p = Path(path).resolve()
             cmd = ["gs", "-q", "-dNODISPLAY", "-dSAFER", f"--permit-file-read={resolved_p}", "-c", f"({resolved_p}) (r) file runpdfbegin pdfpagecount = quit"]
             result = subprocess.run(cmd, capture_output=True, text=True)
@@ -251,26 +354,16 @@ def split_pdf(
             if not page_ranges:
                 return None
 
-        any_success = False
-        failed_parts = []
+        tasks = []
         for idx, (start, end) in enumerate(page_ranges, 1):
-            if is_current_request_cancelled():
-                break
             out_file = out_directory / f"part_{idx}_{start}-{end}.pdf"
             cmd = ["gs", "-sDEVICE=pdfwrite", "-o", str(out_file), f"-dFirstPage={start}", f"-dLastPage={end}", str(path_obj)]
-            success, err = run_command(cmd)
-            if success and out_file.exists():
-                record_split_generated_file(out_file)
-                if interactive:
-                    console.print(f" [bold green]✓[/bold green] Part {idx} (Pages {start}-{end}): [bold green]DONE[/bold green]")
-                any_success = True
-            else:
-                failed_parts.append({"part": idx, "error": err or "Failed to extract page range"})
-                if interactive:
-                    console.print(f" [bold red]✗[/bold red] Part {idx} (Pages {start}-{end}): [bold red]FAILED[/bold red]")
-            if is_current_request_cancelled():
-                break
-        record_split_failed_parts(failed_parts)
+            tasks.append((idx, f"Part {idx} (Pages {start}-{end})", lambda c=cmd: run_command(c), out_file))
+        any_success = _run_split_tasks_parallel(
+            tasks,
+            interactive=interactive,
+            default_error="Failed to extract page range",
+        )
 
         if any_success:
             if interactive:
@@ -301,29 +394,19 @@ def split_pdf(
         base_size = total_pages // parts_count
         remainder = total_pages % parts_count
         current_page = 1
-        any_success = False
-        failed_parts = []
+        tasks = []
         for i in range(parts_count):
-            if is_current_request_cancelled():
-                break
             count = base_size + (1 if i < remainder else 0)
             end_page = current_page + count - 1
             out_file = out_directory / f"part_{i+1}_{current_page}-{end_page}.pdf"
             cmd = ["gs", "-sDEVICE=pdfwrite", "-o", str(out_file), f"-dFirstPage={current_page}", f"-dLastPage={end_page}", str(path_obj)]
-            success, err = run_command(cmd)
-            if success and out_file.exists():
-                record_split_generated_file(out_file)
-                if interactive:
-                    console.print(f" [bold green]✓[/bold green] Part {i+1} (Pages {current_page}-{end_page}): [bold green]DONE[/bold green]")
-                any_success = True
-            else:
-                failed_parts.append({"part": i + 1, "error": err or "Failed to extract page segment"})
-                if interactive:
-                    console.print(f" [bold red]✗[/bold red] Part {i+1} (Pages {current_page}-{end_page}): [bold red]FAILED[/bold red]")
+            tasks.append((i + 1, f"Part {i+1} (Pages {current_page}-{end_page})", lambda c=cmd: run_command(c), out_file))
             current_page = end_page + 1
-            if is_current_request_cancelled():
-                break
-        record_split_failed_parts(failed_parts)
+        any_success = _run_split_tasks_parallel(
+            tasks,
+            interactive=interactive,
+            default_error="Failed to extract page segment",
+        )
 
         if any_success:
             if interactive:
@@ -457,14 +540,14 @@ def split_video(
         if extra_vf_filters:
             cmd += ["-vf", ",".join(extra_vf_filters)]
         cmd += ["-c:v", encoder] + post_flags + ["-c:a", audio_codec, "-y", "-loglevel", "error", str(out_file)]
-        ok, err = run_command(cmd)
+        ok, err = run_command(apply_ffmpeg_thread_limit(cmd))
         if not ok and encoder != "libx264" and target_ext != "WEBM":
             fallback_cmd = [
                 "ffmpeg", *seek_args, "-i", str(path_obj),
                 "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac",
                 "-y", "-loglevel", "error", str(out_file),
             ]
-            return run_command(fallback_cmd)
+            return run_command(apply_ffmpeg_thread_limit(fallback_cmd))
         return ok, err
     
     if chosen_mode in ('1', 'interval', 'fixed', 'segments', 'auto'):
@@ -507,26 +590,18 @@ def split_video(
                 interactive=interactive,
             )
 
-        any_success = False
-        failed_parts = []
+        tasks = []
         for i in range(num_segments):
-            if is_current_request_cancelled():
-                break
             start = i * split_interval
             out_file = out_directory / f"part_{i+1:03d}{out_ext}"
-            success, err = _run_split_segment(["-ss", str(start), "-t", str(split_interval)], out_file)
-            if success and out_file.exists():
-                record_split_generated_file(out_file)
-                if interactive:
-                    console.print(f" [bold green]✓[/bold green] Part {i+1}: [bold green]DONE[/bold green]")
-                any_success = True
-            else:
-                failed_parts.append({"part": i + 1, "error": err or "Failed to generate segment"})
-                if interactive:
-                    console.print(f" [bold red]✗[/bold red] Part {i+1}: [bold red]FAILED[/bold red]")
-            if is_current_request_cancelled():
-                break
-        record_split_failed_parts(failed_parts)
+            seek = ["-ss", str(start), "-t", str(split_interval)]
+            tasks.append((i + 1, f"Part {i+1}", lambda s=seek, o=out_file: _run_split_segment(s, o), out_file))
+        any_success = _run_split_tasks_parallel(
+            tasks,
+            interactive=interactive,
+            is_gpu_heavy=(hwaccel != "none"),
+            default_error="Failed to generate segment",
+        )
 
         if any_success:
             if interactive:
@@ -547,25 +622,18 @@ def split_video(
             if not time_ranges:
                 return None
             
-        any_success = False
-        failed_parts = []
+        tasks = []
         for idx, (start, end) in enumerate(time_ranges, 1):
-            if is_current_request_cancelled():
-                break
             out_file = out_directory / f"part_{idx}_{int(start)}-{int(end)}{out_ext}"
-            success, err = _run_split_segment(["-ss", str(start), "-to", str(end)], out_file)
-            if success and out_file.exists():
-                record_split_generated_file(out_file)
-                if interactive:
-                    console.print(f" [bold green]✓[/bold green] Part {idx} ({format_seconds(start)} to {format_seconds(end)}): [bold green]DONE[/bold green]")
-                any_success = True
-            else:
-                failed_parts.append({"part": idx, "error": err or "Failed to generate segment"})
-                if interactive:
-                    console.print(f" [bold red]✗[/bold red] Part {idx} ({format_seconds(start)} to {format_seconds(end)}): [bold red]FAILED[/bold red]")
-            if is_current_request_cancelled():
-                break
-        record_split_failed_parts(failed_parts)
+            seek = ["-ss", str(start), "-to", str(end)]
+            label = f"Part {idx} ({format_seconds(start)} to {format_seconds(end)})"
+            tasks.append((idx, label, lambda s=seek, o=out_file: _run_split_segment(s, o), out_file))
+        any_success = _run_split_tasks_parallel(
+            tasks,
+            interactive=interactive,
+            is_gpu_heavy=(accurate and hwaccel != "none"),
+            default_error="Failed to generate segment",
+        )
 
         if any_success:
             if interactive:
@@ -613,26 +681,18 @@ def split_video(
                 interactive=interactive,
             )
 
-        any_success = False
-        failed_parts = []
+        tasks = []
         for i in range(parts_count):
-            if is_current_request_cancelled():
-                break
             start = i * split_interval
             out_file = out_directory / f"part_{i+1:03d}{out_ext}"
-            success, err = _run_split_segment(["-ss", str(start), "-t", str(split_interval)], out_file)
-            if success and out_file.exists():
-                record_split_generated_file(out_file)
-                if interactive:
-                    console.print(f" [bold green]✓[/bold green] Part {i+1}: [bold green]DONE[/bold green]")
-                any_success = True
-            else:
-                failed_parts.append({"part": i + 1, "error": err or "Failed to generate segment"})
-                if interactive:
-                    console.print(f" [bold red]✗[/bold red] Part {i+1}: [bold red]FAILED[/bold red]")
-            if is_current_request_cancelled():
-                break
-        record_split_failed_parts(failed_parts)
+            seek = ["-ss", str(start), "-t", str(split_interval)]
+            tasks.append((i + 1, f"Part {i+1}", lambda s=seek, o=out_file: _run_split_segment(s, o), out_file))
+        any_success = _run_split_tasks_parallel(
+            tasks,
+            interactive=interactive,
+            is_gpu_heavy=(hwaccel != "none"),
+            default_error="Failed to generate segment",
+        )
 
         if any_success:
             if interactive:
@@ -739,26 +799,17 @@ def split_audio(
             if not time_ranges:
                 return None
             
-        any_success = False
-        failed_parts = []
+        tasks = []
         for idx, (start, end) in enumerate(time_ranges, 1):
-            if is_current_request_cancelled():
-                break
             out_file = out_directory / f"part_{idx}_{int(start)}-{int(end)}{out_ext}"
             cmd = ["ffmpeg", "-ss", str(start), "-to", str(end), "-i", str(path_obj), "-c", "copy", "-y", "-loglevel", "error", str(out_file)]
-            success, err = run_command(cmd)
-            if success and out_file.exists():
-                record_split_generated_file(out_file)
-                if interactive:
-                    console.print(f" [bold green]✓[/bold green] Part {idx} ({format_seconds(start)} to {format_seconds(end)}): [bold green]DONE[/bold green]")
-                any_success = True
-            else:
-                failed_parts.append({"part": idx, "error": err or "Failed to generate segment"})
-                if interactive:
-                    console.print(f" [bold red]✗[/bold red] Part {idx} ({format_seconds(start)} to {format_seconds(end)}): [bold red]FAILED[/bold red]")
-            if is_current_request_cancelled():
-                break
-        record_split_failed_parts(failed_parts)
+            label = f"Part {idx} ({format_seconds(start)} to {format_seconds(end)})"
+            tasks.append((idx, label, lambda c=cmd: run_command(c), out_file))
+        any_success = _run_split_tasks_parallel(
+            tasks,
+            interactive=interactive,
+            default_error="Failed to generate segment",
+        )
             
         if any_success:
             if interactive:
@@ -934,27 +985,17 @@ def split_gif(
 
             if interactive:
                 console.print(f"[bold cyan]Splitting into segments of {split_interval}s...[/bold cyan]")
-            any_success = False
-            failed_parts = []
+            tasks = []
             for i in range(num_segments):
-                if is_current_request_cancelled():
-                    break
                 start = i * split_interval
                 out_file = out_directory / f"part_{i+1:03d}.gif"
                 cmd = ["ffmpeg", "-ss", str(start), "-t", str(split_interval), "-i", str(path_obj), "-y", "-loglevel", "error", str(out_file)]
-                success, err = run_command(cmd)
-                if success and out_file.exists():
-                    record_split_generated_file(out_file)
-                    if interactive:
-                        console.print(f" [bold green]✓[/bold green] Part {i+1}: [bold green]DONE[/bold green]")
-                    any_success = True
-                else:
-                    failed_parts.append({"part": i + 1, "error": err or "Failed to generate segment"})
-                    if interactive:
-                        console.print(f" [bold red]✗[/bold red] Part {i+1}: [bold red]FAILED[/bold red]")
-                if is_current_request_cancelled():
-                    break
-            record_split_failed_parts(failed_parts)
+                tasks.append((i + 1, f"Part {i+1}", lambda c=cmd: run_command(apply_ffmpeg_thread_limit(c)), out_file))
+            any_success = _run_split_tasks_parallel(
+                tasks,
+                interactive=interactive,
+                default_error="Failed to generate segment",
+            )
                     
             if any_success:
                 if interactive:
@@ -975,26 +1016,17 @@ def split_gif(
                 if not time_ranges:
                     return None
                     
-            any_success = False
-            failed_parts = []
+            tasks = []
             for idx, (start, end) in enumerate(time_ranges, 1):
-                if is_current_request_cancelled():
-                    break
                 out_file = out_directory / f"part_{idx}_{int(start)}-{int(end)}.gif"
                 cmd = ["ffmpeg", "-ss", str(start), "-to", str(end), "-i", str(path_obj), "-y", "-loglevel", "error", str(out_file)]
-                success, err = run_command(cmd)
-                if success and out_file.exists():
-                    record_split_generated_file(out_file)
-                    if interactive:
-                        console.print(f" [bold green]✓[/bold green] Part {idx} ({format_seconds(start)} to {format_seconds(end)}): [bold green]DONE[/bold green]")
-                    any_success = True
-                else:
-                    failed_parts.append({"part": idx, "error": err or "Failed to generate segment"})
-                    if interactive:
-                        console.print(f" [bold red]✗[/bold red] Part {idx} ({format_seconds(start)} to {format_seconds(end)}): [bold red]FAILED[/bold red]")
-                if is_current_request_cancelled():
-                    break
-            record_split_failed_parts(failed_parts)
+                label = f"Part {idx} ({format_seconds(start)} to {format_seconds(end)})"
+                tasks.append((idx, label, lambda c=cmd: run_command(apply_ffmpeg_thread_limit(c)), out_file))
+            any_success = _run_split_tasks_parallel(
+                tasks,
+                interactive=interactive,
+                default_error="Failed to generate segment",
+            )
                     
             if any_success:
                 if interactive:
@@ -1029,27 +1061,17 @@ def split_gif(
 
             if interactive:
                 console.print(f"[bold cyan]Splitting into {parts_count} equal parts (~{split_interval:.2f}s each)...[/bold cyan]")
-            any_success = False
-            failed_parts = []
+            tasks = []
             for i in range(parts_count):
-                if is_current_request_cancelled():
-                    break
                 start = i * split_interval
                 out_file = out_directory / f"part_{i+1:03d}.gif"
                 cmd = ["ffmpeg", "-ss", str(start), "-t", str(split_interval), "-i", str(path_obj), "-y", "-loglevel", "error", str(out_file)]
-                success, err = run_command(cmd)
-                if success and out_file.exists():
-                    record_split_generated_file(out_file)
-                    if interactive:
-                        console.print(f" [bold green]✓[/bold green] Part {i+1}: [bold green]DONE[/bold green]")
-                    any_success = True
-                else:
-                    failed_parts.append({"part": i + 1, "error": err or "Failed to generate segment"})
-                    if interactive:
-                        console.print(f" [bold red]✗[/bold red] Part {i+1}: [bold red]FAILED[/bold red]")
-                if is_current_request_cancelled():
-                    break
-            record_split_failed_parts(failed_parts)
+                tasks.append((i + 1, f"Part {i+1}", lambda c=cmd: run_command(apply_ffmpeg_thread_limit(c)), out_file))
+            any_success = _run_split_tasks_parallel(
+                tasks,
+                interactive=interactive,
+                default_error="Failed to generate segment",
+            )
                     
             if any_success:
                 if interactive:

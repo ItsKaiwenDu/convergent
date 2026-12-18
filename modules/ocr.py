@@ -1,36 +1,62 @@
+import concurrent.futures
+import contextvars
+import importlib.util
 import os
 import re
 import sys
 import subprocess
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from customs.run_command import (
+    CURRENT_CHILD_THREADS,
     LAST_COMMAND_STDERR,
     LAST_COMMAND_STDOUT,
+    compute_child_thread_limit,
     get_last_command_stderr,
     get_last_command_stdout,
+    is_current_request_cancelled,
     run_command,
     run_command_output,
+    which_cached,
 )
 
-HAS_MACOS_VISION = False
-if sys.platform == "darwin":
-    try:
+# Defer heavy PyObjC imports until _ocr_macos_native is actually invoked;
+# check availability cheaply via find_spec so HAS_MACOS_VISION stays a plain bool
+# compatible with unittest.mock.patch("modules.ocr.HAS_MACOS_VISION", ...).
+HAS_MACOS_VISION = (
+    sys.platform == "darwin"
+    and importlib.util.find_spec("objc") is not None
+    and importlib.util.find_spec("Foundation") is not None
+    and importlib.util.find_spec("Vision") is not None
+)
+
+_VISION_LOCK = threading.Lock()
+_VISION_MODULES = None
+
+
+def _load_macos_vision():
+    global _VISION_MODULES
+    if _VISION_MODULES is not None:
+        return _VISION_MODULES
+    with _VISION_LOCK:
+        if _VISION_MODULES is not None:
+            return _VISION_MODULES
         import objc  # type: ignore
         from Foundation import NSURL  # type: ignore
         from Vision import VNImageRequestHandler, VNRecognizeTextRequest  # type: ignore
-        HAS_MACOS_VISION = True
-    except ImportError:
-        pass
+        _VISION_MODULES = (objc, NSURL, VNImageRequestHandler, VNRecognizeTextRequest)
+        return _VISION_MODULES
+
 
 def required_dependencies(source_format, target_format, **options):
     tools = [] if HAS_MACOS_VISION else ["tesseract"]
     if source_format == "PDF":
-        if not any(shutil.which(cmd) for cmd in ("pdftoppm", "gs")):
+        if not any(which_cached(cmd, shutil.which) for cmd in ("pdftoppm", "gs")):
             tools.append("ghostscript")
     elif not HAS_MACOS_VISION and source_format not in ("PNG", "JPG", "JPEG", "WEBP"):
-        if not any(shutil.which(cmd) for cmd in ("sips", "magick", "convert", "ffmpeg")):
+        if not any(which_cached(cmd, shutil.which) for cmd in ("sips", "magick", "convert", "ffmpeg")):
             tools.append("imagemagick")
     if target_format == "DOCX":
         tools.append("pandoc")
@@ -48,7 +74,7 @@ def _convert_image_to_temp_png(source: Path) -> Path:
     tmp_png = Path(tmp_png_path)
     
     # Try sips first (macOS native, zero dependencies)
-    if shutil.which("sips"):
+    if which_cached("sips", shutil.which):
         result = subprocess.run(
             ["sips", "-s", "format", "png", str(source), "--out", str(tmp_png)],
             capture_output=True, text=True
@@ -57,14 +83,14 @@ def _convert_image_to_temp_png(source: Path) -> Path:
             return tmp_png
     
     # Fallback: ImageMagick
-    if shutil.which("magick"):
+    if which_cached("magick", shutil.which):
         result = subprocess.run(
             ["magick", str(source), str(tmp_png)],
             capture_output=True, text=True
         )
         if result.returncode == 0 and tmp_png.exists():
             return tmp_png
-    elif shutil.which("convert"):
+    elif which_cached("convert", shutil.which):
         result = subprocess.run(
             ["convert", str(source), str(tmp_png)],
             capture_output=True, text=True
@@ -73,7 +99,7 @@ def _convert_image_to_temp_png(source: Path) -> Path:
             return tmp_png
 
     # Fallback: FFmpeg
-    if shutil.which("ffmpeg"):
+    if which_cached("ffmpeg", shutil.which):
         result = subprocess.run(
             ["ffmpeg", "-y", "-i", str(source), str(tmp_png)],
             capture_output=True, text=True
@@ -108,7 +134,7 @@ def _looks_like_encrypted_pdf_error(text: str) -> bool:
 
 def _is_pdf_encrypted_hint(source: Path) -> bool:
     """Best-effort check for PDF encryption via macOS metadata or PDF /Encrypt trailer key."""
-    if shutil.which("mdls"):
+    if which_cached("mdls", shutil.which):
         try:
             res = subprocess.run(
                 ["mdls", "-name", "kMDItemSecurityMethod", "-raw", str(source)],
@@ -175,7 +201,7 @@ def _convert_pdf_to_temp_images(source: Path):
         raise RuntimeError(message)
 
     # 1. pdftoppm (poppler) - fast & native rendering
-    if shutil.which("pdftoppm"):
+    if which_cached("pdftoppm", shutil.which):
         out_prefix = temp_dir / "page"
         success, diag = _run_pdf_render_command(
             ["pdftoppm", "-png", "-r", "300", str(source), str(out_prefix)]
@@ -191,7 +217,7 @@ def _convert_pdf_to_temp_images(source: Path):
             last_diag = diag
 
     # 2. Ghostscript (gs)
-    if shutil.which("gs"):
+    if which_cached("gs", shutil.which):
         resolved_source = Path(source).resolve()
         resolved_temp = Path(temp_dir).resolve()
         out_pattern = resolved_temp / "page_%04d.png"
@@ -213,7 +239,7 @@ def _convert_pdf_to_temp_images(source: Path):
             last_diag = diag
 
     # 3. ImageMagick (magick / convert)
-    im_cmd = "magick" if shutil.which("magick") else ("convert" if shutil.which("convert") else None)
+    im_cmd = "magick" if which_cached("magick", shutil.which) else ("convert" if which_cached("convert", shutil.which) else None)
     if im_cmd:
         out_pattern = temp_dir / "page_%04d.png"
         success, diag = _run_pdf_render_command([im_cmd, "-density", "300", str(source), str(out_pattern)])
@@ -228,7 +254,7 @@ def _convert_pdf_to_temp_images(source: Path):
             last_diag = diag
 
     # 4. sips (macOS fallback only when no dedicated PDF renderer is available)
-    if not attempted_renderers and shutil.which("sips"):
+    if not attempted_renderers and which_cached("sips", shutil.which):
         if _is_pdf_encrypted_hint(source):
             _abort(f"Cannot OCR encrypted or password-protected PDF: {source.name}")
         out_png = temp_dir / "page_0001.png"
@@ -275,40 +301,82 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
     else:
         ocr_sources = [source]
 
-    try:
-        page_texts = []
-        for ocr_src in ocr_sources:
-            text = ""
-            # 1. Try macOS Vision first (zero installation, hardware-accelerated)
-            if HAS_MACOS_VISION:
-                try:
-                    text = _ocr_macos_native(ocr_src)
-                except Exception:
-                    # If there's an error, fallback to Tesseract
-                    pass
-                    
-            # 2. Fallback/Standard option: Tesseract CLI
-            if not text:
-                iter_temp_png = None
-                try:
-                    suffix = ocr_src.suffix.lower()
-                    if suffix in (".heic", ".heif"):
+    def _ocr_single_source(ocr_src: Path) -> str:
+        if is_current_request_cancelled():
+            return ""
+        text = ""
+        # 1. Try macOS Vision first (zero installation, hardware-accelerated)
+        if HAS_MACOS_VISION:
+            try:
+                text = _ocr_macos_native(ocr_src)
+            except Exception:
+                # If there's an error, fallback to Tesseract
+                pass
+
+        # 2. Fallback/Standard option: Tesseract CLI
+        if not text:
+            if is_current_request_cancelled():
+                return ""
+            iter_temp_png = None
+            try:
+                suffix = ocr_src.suffix.lower()
+                if suffix in (".heic", ".heif"):
+                    iter_temp_png = _convert_image_to_temp_png(ocr_src)
+                    text = _ocr_tesseract(iter_temp_png)
+                elif suffix == ".webp":
+                    try:
+                        text = _ocr_tesseract(ocr_src)
+                    except RuntimeError:
                         iter_temp_png = _convert_image_to_temp_png(ocr_src)
                         text = _ocr_tesseract(iter_temp_png)
-                    elif suffix == ".webp":
-                        try:
-                            text = _ocr_tesseract(ocr_src)
-                        except RuntimeError:
-                            iter_temp_png = _convert_image_to_temp_png(ocr_src)
-                            text = _ocr_tesseract(iter_temp_png)
-                    else:
-                        text = _ocr_tesseract(ocr_src)
-                finally:
-                    if iter_temp_png is not None and iter_temp_png.exists():
-                        iter_temp_png.unlink()
+                else:
+                    text = _ocr_tesseract(ocr_src)
+            finally:
+                if iter_temp_png is not None and iter_temp_png.exists():
+                    iter_temp_png.unlink()
+        return text
 
-            if text.strip():
-                page_texts.append(text)
+    try:
+        if len(ocr_sources) > 1:
+            max_workers = min(len(ocr_sources), os.cpu_count() or 4)
+            parent_cap = CURRENT_CHILD_THREADS.get()
+            page_thread_cap = compute_child_thread_limit(max_workers)
+            if parent_cap is not None and page_thread_cap is not None:
+                effective_cap = min(parent_cap, page_thread_cap)
+            else:
+                effective_cap = page_thread_cap if page_thread_cap is not None else parent_cap
+
+            ordered_texts = [None] * len(ocr_sources)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                future_to_idx = {}
+                for idx, ocr_src in enumerate(ocr_sources):
+                    if is_current_request_cancelled():
+                        break
+                    ctx = contextvars.copy_context()
+                    if effective_cap is not None:
+                        ctx.run(CURRENT_CHILD_THREADS.set, effective_cap)
+                    fut = executor.submit(ctx.run, _ocr_single_source, ocr_src)
+                    future_to_idx[fut] = idx
+
+                for fut in concurrent.futures.as_completed(future_to_idx):
+                    if is_current_request_cancelled():
+                        for rem in future_to_idx:
+                            rem.cancel()
+                        return False, "Operation cancelled."
+                    idx = future_to_idx[fut]
+                    ordered_texts[idx] = fut.result()
+
+            if is_current_request_cancelled():
+                return False, "Operation cancelled."
+            page_texts = [t for t in ordered_texts if t and t.strip()]
+        else:
+            page_texts = []
+            for ocr_src in ocr_sources:
+                if is_current_request_cancelled():
+                    return False, "Operation cancelled."
+                text = _ocr_single_source(ocr_src)
+                if text and text.strip():
+                    page_texts.append(text)
 
         combined_text = "\n\n".join(page_texts)
 
@@ -324,7 +392,7 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
                 with open(temp_md, "w", encoding="utf-8") as f:
                     f.write(combined_text)
                 
-                if shutil.which("pandoc"):
+                if which_cached("pandoc", shutil.which):
                     result = subprocess.run(
                         ["pandoc", str(temp_md), "-o", str(output)],
                         capture_output=True,
@@ -346,7 +414,7 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
                     f.write(combined_text)
                 
                 # Try typst first
-                if shutil.which("typst"):
+                if which_cached("typst", shutil.which):
                     result = subprocess.run(
                         ["typst", "compile", str(temp_md), str(output)],
                         capture_output=True,
@@ -356,7 +424,7 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
                         return True, ""
                 
                 # Fallback to pandoc with typst/default engines
-                if shutil.which("pandoc"):
+                if which_cached("pandoc", shutil.which):
                     result = subprocess.run(
                         ["pandoc", str(temp_md), "-o", str(output), "--pdf-engine=typst"],
                         capture_output=True,
@@ -388,31 +456,39 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
 def _ocr_macos_native(image_path: Path) -> str:
     if not HAS_MACOS_VISION:
         raise ImportError("pyobjc-framework-Vision is not installed. Run 'pip install pyobjc-framework-Vision'")
-        
-    url = NSURL.fileURLWithPath_(str(image_path.resolve()))
-    handler = VNImageRequestHandler.alloc().initWithURL_options_(url, None)
-    
-    request = VNRecognizeTextRequest.alloc().init()
-    request.setRecognitionLevel_(0)  # 0 = Accurate, 1 = Fast
-    
-    success, error = handler.performRequests_error_([request], None)
-    if not success:
-        raise RuntimeError("macOS Vision OCR failed")
-        
-    results = request.results()
-    if not results:
-        return ""
-        
-    text_lines = []
-    for r in results:
-        candidates = r.topCandidates_(1)
-        if candidates:
-            text_lines.append(candidates[0].string())
-            
-    return "\n".join(text_lines)
+
+    objc, NSURL, VNImageRequestHandler, VNRecognizeTextRequest = _load_macos_vision()
+
+    def _run_vision():
+        url = NSURL.fileURLWithPath_(str(image_path.resolve()))
+        handler = VNImageRequestHandler.alloc().initWithURL_options_(url, None)
+
+        request = VNRecognizeTextRequest.alloc().init()
+        request.setRecognitionLevel_(0)  # 0 = Accurate, 1 = Fast
+
+        success, error = handler.performRequests_error_([request], None)
+        if not success:
+            raise RuntimeError("macOS Vision OCR failed")
+
+        results = request.results()
+        if not results:
+            return ""
+
+        text_lines = []
+        for r in results:
+            candidates = r.topCandidates_(1)
+            if candidates:
+                text_lines.append(candidates[0].string())
+
+        return "\n".join(text_lines)
+
+    if hasattr(objc, "autorelease_pool"):
+        with objc.autorelease_pool():
+            return _run_vision()
+    return _run_vision()
 
 def _ocr_tesseract(image_path: Path) -> str:
-    if not shutil.which("tesseract"):
+    if not which_cached("tesseract", shutil.which):
         raise FileNotFoundError("Tesseract is not installed. Install via: brew install tesseract")
     code, stdout, stderr = run_command_output(["tesseract", str(image_path.resolve()), "stdout"])
     if code != 0:

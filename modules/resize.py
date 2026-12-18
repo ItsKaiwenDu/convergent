@@ -8,8 +8,16 @@ import shutil
 import subprocess
 import multiprocessing
 import concurrent.futures
+import contextvars
 from pathlib import Path
-from customs.run_command import run_command, send_to_trash
+from customs.run_command import (
+    CURRENT_CHILD_THREADS,
+    apply_ffmpeg_thread_limit,
+    compute_child_thread_limit,
+    run_command,
+    send_to_trash,
+    which_cached,
+)
 from customs.file_process import prompt_move_files, is_ignored_system_file
 from customs.console import prompt_strip_metadata, prompt_video_fps, prompt_resolution, prompt_destination, flush_stdin, clean_paths
 from customs.check_deps import ensure_dependencies
@@ -34,7 +42,7 @@ def get_image_dimensions(path):
     if p.suffix.lower() == ".pdf":
         return get_pdf_dimensions(path)
 
-    if not shutil.which("magick"):
+    if not which_cached("magick", shutil.which):
         raise RuntimeError("ImageMagick ('magick') is not installed or not in PATH. Please install it with 'brew install imagemagick'.")
     try:
         cmd = ["magick", "identify", "-format", "%w %h %[orientation]", str(path)]
@@ -59,7 +67,7 @@ def get_pdf_dimensions(path):
     Tries ImageMagick identify (with [0] selector) first, then falls back to Ghostscript MediaBox.
     """
     path = Path(path)
-    if shutil.which("magick"):
+    if which_cached("magick", shutil.which):
         try:
             cmd = ["magick", "identify", "-format", "%w %h %[orientation]", f"{path.resolve()}[0]"]
             result = subprocess.run(cmd, capture_output=True, text=True, check=True, errors="replace")
@@ -76,7 +84,7 @@ def get_pdf_dimensions(path):
         except Exception:
             pass
 
-    if shutil.which("gs"):
+    if which_cached("gs", shutil.which):
         try:
             resolved_p = str(path.resolve())
             cmd = [
@@ -94,7 +102,7 @@ def get_pdf_dimensions(path):
         except Exception:
             pass
 
-    if not shutil.which("gs"):
+    if not which_cached("gs", shutil.which):
         raise RuntimeError("Ghostscript ('gs') is not installed or not in PATH. Please install it with 'brew install ghostscript'.")
 
     return None, None
@@ -131,7 +139,7 @@ def _probe_video_stream(path):
     """
     Returns rotation-adjusted (width, height, fps) of a video using a single ffprobe call.
     """
-    if not shutil.which("ffprobe"):
+    if not which_cached("ffprobe", shutil.which):
         raise RuntimeError("FFmpeg ('ffprobe') is not installed or not in PATH. Please install it with 'brew install ffmpeg'.")
     try:
         cmd = [
@@ -501,7 +509,7 @@ def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="a
         if strip_metadata:
             cmd += ["-map_metadata", "-1"]
         cmd += ["-c:v", encoder] + post_flags + ["-c:a", "copy", "-y", "-loglevel", "error", str(actual_output)]
-        success, error = run_command(cmd)
+        success, error = run_command(apply_ffmpeg_thread_limit(cmd))
 
         if not success and encoder != "libx264" and video_ext != "WEBM":
             fallback_cmd = ["ffmpeg", "-i", str(f)]
@@ -512,9 +520,9 @@ def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="a
             if strip_metadata:
                 fallback_cmd += ["-map_metadata", "-1"]
             fallback_cmd += ["-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "copy", "-y", "-loglevel", "error", str(actual_output)]
-            success, error = run_command(fallback_cmd)
+            success, error = run_command(apply_ffmpeg_thread_limit(fallback_cmd))
     elif is_pdf:
-        if shutil.which("gs"):
+        if which_cached("gs", shutil.which):
             cmd = [
                 "gs",
                 "-sDEVICE=pdfwrite",
@@ -564,7 +572,7 @@ def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="a
 
             success, error = run_command(cmd)
 
-        if not success and shutil.which("magick"):
+        if not success and which_cached("magick", shutil.which):
             cmd = ["magick", str(f), "-auto-orient"]
             if crop_needed:
                 cmd += ["-gravity", "center", "-crop", f"{w_crop}x{h_crop}+0+0", "+repage"]
@@ -873,6 +881,34 @@ def resize_media(paths, conv, console, get_char, get_input):
             return " (copied, unchanged)"
         return ""
 
+    def _safe_file_size(p: Path) -> int:
+        try:
+            return p.stat().st_size
+        except OSError:
+            return 0
+
+    scheduled_files = sorted(files, key=_safe_file_size, reverse=True) if len(files) > 1 else list(files)
+    effective_jobs = min(jobs, len(scheduled_files)) if scheduled_files else 1
+    child_threads = compute_child_thread_limit(effective_jobs)
+
+    def _submit_resize_batch(executor):
+        futures = {}
+        for f in scheduled_files:
+            ctx = contextvars.copy_context()
+            if child_threads is not None:
+                ctx.run(CURRENT_CHILD_THREADS.set, child_threads)
+            fut = executor.submit(
+                ctx.run,
+                resize_single_file,
+                f,
+                method,
+                scale_val,
+                target_aspect,
+                **_build_resize_kwargs(f),
+            )
+            futures[fut] = f
+        return futures
+
     if HAS_RICH:
         with Progress(
             SpinnerColumn(),
@@ -885,18 +921,8 @@ def resize_media(paths, conv, console, get_char, get_input):
         ) as progress:
             task = progress.add_task("Resizing...", total=len(files))
             
-            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as executor:
-                futures = {
-                    executor.submit(
-                        resize_single_file,
-                        f,
-                        method,
-                        scale_val,
-                        target_aspect,
-                        **_build_resize_kwargs(f),
-                    ): f
-                    for f in files
-                }
+            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_jobs) as executor:
+                futures = _submit_resize_batch(executor)
                 
                 for future in concurrent.futures.as_completed(futures):
                     name, success, error, duration = future.result()
@@ -913,26 +939,23 @@ def resize_media(paths, conv, console, get_char, get_input):
                         progress.console.print(f" [bold red]✗[/bold red] {name}: [dim]{error.strip()} ({duration:.1f}s)[/dim]")
                     progress.update(task, advance=1)
     else:
-        for f in files:
-            name, success, error, duration = resize_single_file(
-                f,
-                method,
-                scale_val,
-                target_aspect,
-                **_build_resize_kwargs(f),
-            )
-            if success:
-                success_count += 1
-                if error in ("UNCHANGED_SAME_FILE", "COPIED_TO_DEST"):
-                    unchanged_count += 1
-                note = _status_note(error)
-                console.print(f" > {name}... [bold green]DONE{note}[/bold green] [dim]({duration:.1f}s)[/dim]")
-                _record_resize_success(f, error)
-            else:
-                fail_count += 1
-                console.print(f" > {name}... [bold red]FAILED[/bold red] [dim]({duration:.1f}s)[/dim]")
-                if error:
-                    console.print(f"   [dim]{error.strip()}[/dim]")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_jobs) as executor:
+            futures = _submit_resize_batch(executor)
+            for future in concurrent.futures.as_completed(futures):
+                f = futures[future]
+                name, success, error, duration = future.result()
+                if success:
+                    success_count += 1
+                    if error in ("UNCHANGED_SAME_FILE", "COPIED_TO_DEST"):
+                        unchanged_count += 1
+                    note = _status_note(error)
+                    console.print(f" > {name}... [bold green]DONE{note}[/bold green] [dim]({duration:.1f}s)[/dim]")
+                    _record_resize_success(f, error)
+                else:
+                    fail_count += 1
+                    console.print(f" > {name}... [bold red]FAILED[/bold red] [dim]({duration:.1f}s)[/dim]")
+                    if error:
+                        console.print(f"   [dim]{error.strip()}[/dim]")
 
     total_time = time.perf_counter() - batch_start_time
     summary_parts = [

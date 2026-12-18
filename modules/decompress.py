@@ -5,7 +5,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 from typing import List, Optional, Tuple
-from customs.run_command import run_command, run_command_output, send_to_trash
+from customs.run_command import run_command, run_command_output, send_to_trash, which_cached
 
 COMPOUND_ARCHIVE_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst")
 
@@ -25,7 +25,7 @@ def required_dependencies(path):
     if name.endswith(".zip"):
         return ["unzip"]
     if name.endswith((".rar", ".7z")):
-        return [] if name.endswith(".rar") and shutil.which("unrar") else ["sevenzip"]
+        return [] if name.endswith(".rar") and which_cached("unrar", shutil.which) else ["sevenzip"]
     return ["tar"]
 
 
@@ -43,13 +43,13 @@ def decompress(path, output_dir=None, password=None):
     cwd = path_obj.parent
     
     sevenzip_exec = "7z"
-    if not shutil.which("7z") and shutil.which("7zz"):
+    if not which_cached("7z", shutil.which) and which_cached("7zz", shutil.which):
         sevenzip_exec = "7zz"
 
     ext = path_obj.name.lower()
     
     if ext.endswith(".zip"):
-        if not shutil.which("unzip"):
+        if not which_cached("unzip", shutil.which):
             return False, "Required utility 'unzip' is not installed on your system.", None
         cmd = ["unzip", "-o"]
         if password:
@@ -58,7 +58,7 @@ def decompress(path, output_dir=None, password=None):
             cmd.extend(["-P", ""])
         cmd.extend([str(path_obj), "-d", str(output_dir)])
     elif ext.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tzst")):
-        if not shutil.which("tar"):
+        if not which_cached("tar", shutil.which):
             return False, "Required utility 'tar' is not installed on your system.", None
         if ext.endswith(".tar.gz") or ext.endswith(".tgz"):
             cmd = ["tar", "-xzf", str(path_obj), "-C", str(output_dir)]
@@ -71,13 +71,13 @@ def decompress(path, output_dir=None, password=None):
         else:
             cmd = ["tar", "-xf", str(path_obj), "-C", str(output_dir)]
     elif ext.endswith(".7z"):
-        if not shutil.which(sevenzip_exec):
+        if not which_cached(sevenzip_exec, shutil.which):
             return False, "7-Zip is not installed on your system.\nTo install it, run:\n   brew install sevenzip", None
         cmd = [sevenzip_exec, "x", "-y", f"-p{password}" if password else "-p-", str(path_obj), f"-o{str(output_dir)}"]
     elif ext.endswith(".rar"):
-        if shutil.which("unrar"):
+        if which_cached("unrar", shutil.which):
             cmd = ["unrar", "x", "-o+", f"-p{password}" if password else "-p-", str(path_obj), f"{str(output_dir)}/"]
-        elif shutil.which(sevenzip_exec):
+        elif which_cached(sevenzip_exec, shutil.which):
             cmd = [sevenzip_exec, "x", "-y", f"-p{password}" if password else "-p-", str(path_obj), f"-o{str(output_dir)}"]
         else:
             return False, f"Neither 'unrar' nor '{sevenzip_exec}' is installed on your system.\nTo extract RAR archives, please install 7-Zip by running:\n   brew install sevenzip", None
@@ -97,7 +97,7 @@ def decompress(path, output_dir=None, password=None):
 
 
 def _sevenzip_exec() -> str:
-    if not shutil.which("7z") and shutil.which("7zz"):
+    if not which_cached("7z", shutil.which) and which_cached("7zz", shutil.which):
         return "7zz"
     return "7z"
 
@@ -179,20 +179,20 @@ def list_archive_members(path, password=None) -> Optional[List[Tuple[str, bool]]
             with tarfile.open(path_obj, "r:*") as tf:
                 return [(m.name, m.isdir()) for m in tf.getmembers()]
         except Exception:
-            if ext.endswith((".tar.zst", ".tzst")) and shutil.which("tar"):
+            if ext.endswith((".tar.zst", ".tzst")) and which_cached("tar", shutil.which):
                 code, stdout, _ = run_command_output(["tar", "--zstd", "-tf", str(path_obj)])
                 if code == 0:
                     return [(line.rstrip("/"), line.endswith("/")) for line in stdout.splitlines() if line.strip()]
             return None
 
     pw_flag = f"-p{password}" if password else "-p-"
-    if ext.endswith(".rar") and shutil.which("unrar"):
+    if ext.endswith(".rar") and which_cached("unrar", shutil.which):
         code, stdout, _ = run_command_output(["unrar", "lt", pw_flag, str(path_obj)])
         if code == 0:
             return _parse_unrar_lt_members(stdout)
 
     sevenzip_exec = _sevenzip_exec()
-    if ext.endswith((".7z", ".rar")) and shutil.which(sevenzip_exec):
+    if ext.endswith((".7z", ".rar")) and which_cached(sevenzip_exec, shutil.which):
         code, stdout, _ = run_command_output([sevenzip_exec, "l", "-slt", pw_flag, str(path_obj)])
         if code == 0:
             return _parse_7z_slt_members(stdout)
