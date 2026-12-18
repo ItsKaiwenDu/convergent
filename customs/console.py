@@ -236,6 +236,55 @@ def prompt_video_fps(get_char_func=None, get_input_func=None, allow_default=True
         return "invalid", None
 
 
+def prompt_resolution(get_char_func=None, get_input_func=None, console_obj=None):
+    con = console_obj or console
+    gc = get_char_func or get_char
+    gi = get_input_func or get_input
+    import time
+    from modules.resize import parse_resolution
+
+    con.print("\n[bold yellow]Select Target Resolution:[/bold yellow] [dim](shorter side; files at or below target stay as is)[/dim]")
+    con.print(" [bold cyan]1.[/bold cyan] 4K (2160p)")
+    con.print(" [bold cyan]2.[/bold cyan] 1440p (2K)")
+    con.print(" [bold cyan]3.[/bold cyan] 1080p (Full HD)")
+    con.print(" [bold cyan]4.[/bold cyan] 720p (HD)")
+    con.print(" [bold cyan]5.[/bold cyan] 480p")
+    con.print(" [bold cyan]6.[/bold cyan] 360p")
+    con.print(" [bold cyan]7.[/bold cyan] Custom (e.g., 144p, 240p, 540p)")
+    con.print(" [bold white]B[/bold white]. Back")
+    choice = gc("\nSelect Option: ")
+    if choice.lower() == 'b':
+        con.print()
+        return "back", None
+
+    option_map = {
+        '1': 2160,
+        '2': 1440,
+        '3': 1080,
+        '4': 720,
+        '5': 480,
+        '6': 360,
+    }
+    if choice in option_map:
+        con.print()
+        return "success", option_map[choice]
+    elif choice == '7':
+        val_str = gi("\nEnter target resolution (e.g. 144p, 720p, 4K): ")
+        if not val_str or val_str.lower() == 'b':
+            return "invalid", None
+        try:
+            val = parse_resolution(val_str)
+            return "success", val
+        except ValueError:
+            con.print("[bold red]Invalid resolution.[/bold red]")
+            time.sleep(0.5)
+            return "invalid", None
+    else:
+        con.print(" [dim]Invalid choice[/dim]")
+        time.sleep(0.5)
+        return "invalid", None
+
+
 def clean_paths(path_str):
     if not path_str:
         return []

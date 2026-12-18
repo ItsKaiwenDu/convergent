@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import math
 import time
@@ -10,7 +11,7 @@ import concurrent.futures
 from pathlib import Path
 from customs.run_command import run_command, send_to_trash
 from customs.file_process import prompt_move_files, is_ignored_system_file
-from customs.console import prompt_strip_metadata, prompt_video_fps, prompt_destination, flush_stdin, clean_paths
+from customs.console import prompt_strip_metadata, prompt_video_fps, prompt_resolution, prompt_destination, flush_stdin, clean_paths
 from customs.check_deps import ensure_dependencies
 from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
 
@@ -228,7 +229,53 @@ def make_even(n):
         val += 1
     return val
 
-def calculate_crop_and_scale(w, h, method, scale_val, target_aspect):
+RESOLUTION_ALIASES = {
+    "8k": 4320,
+    "4k": 2160,
+    "uhd": 2160,
+    "2k": 1440,
+    "qhd": 1440,
+    "fhd": 1080,
+    "hd": 720,
+    "sd": 480,
+}
+
+
+def parse_resolution(value):
+    """
+    Parses a YouTube-style resolution label or pixel value into a positive integer short-edge pixel target.
+    Accepts aliases ('4K', '2K', '8K', 'UHD', 'QHD', 'FHD', 'HD', 'SD'),
+    suffixed values ('144p', '720p', '1080P', '720px'), or positive integers (720, '720').
+    """
+    if isinstance(value, bool) or value is None:
+        raise ValueError(
+            f"Invalid resolution: {value}. Use presets like 4K, 1440p, 1080p, 720p, 480p, 360p, 144p, or a positive integer."
+        )
+    if isinstance(value, int):
+        if value <= 0:
+            raise ValueError(f"Resolution must be greater than 0, got {value}.")
+        return value
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Invalid resolution: {value}. Use presets like 4K, 1440p, 1080p, 720p, 480p, 360p, 144p, or a positive integer."
+        )
+    text = value.strip().lower()
+    if not text:
+        raise ValueError("Resolution cannot be empty.")
+    if text in RESOLUTION_ALIASES:
+        return RESOLUTION_ALIASES[text]
+    match = re.fullmatch(r"(\d+)\s*(?:px|p)?", text)
+    if not match:
+        raise ValueError(
+            f"Invalid resolution: {value}. Use presets like 4K, 1440p, 1080p, 720p, 480p, 360p, 144p, or a positive integer."
+        )
+    pixels = int(match.group(1))
+    if pixels <= 0:
+        raise ValueError(f"Resolution must be greater than 0, got {value}.")
+    return pixels
+
+
+def calculate_crop_and_scale(w, h, method, scale_val, target_aspect, keep_lower_resolution=True):
     """
     Given original dimensions w, h, target resize method, scale value, and target aspect ratio,
     returns (w_crop, h_crop, w_final, h_final).
@@ -280,13 +327,24 @@ def calculate_crop_and_scale(w, h, method, scale_val, target_aspect):
             raise ValueError(f"Target width must be greater than 0, got {scale_val}")
         w_final = scale_val
         h_final = int(round(scale_val * (h_crop / w_crop)))
+    elif method == 'r':
+        target_res = parse_resolution(scale_val)
+        short_edge = min(w_crop, h_crop)
+        if keep_lower_resolution and short_edge <= target_res:
+            w_final, h_final = w_crop, h_crop
+        elif w_crop >= h_crop:
+            h_final = target_res
+            w_final = max(1, int(round(target_res * (w_crop / h_crop))))
+        else:
+            w_final = target_res
+            h_final = max(1, int(round(target_res * (h_crop / w_crop))))
     else:
         w_final = w_crop
         h_final = h_crop
 
     return w_crop, h_crop, w_final, h_final
 
-def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="auto", strip_metadata=False, output_path=None, dpi=None, in_place_unchanged=False, cached_dims=None, cached_fps=_UNSET, keep_lower_fps=True):
+def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="auto", strip_metadata=False, output_path=None, dpi=None, in_place_unchanged=False, cached_dims=None, cached_fps=_UNSET, keep_lower_fps=True, keep_lower_resolution=True):
     """
     Resizes/crops a single file (image, video, or PDF) and saves it with a '_resized' suffix.
     """
@@ -355,7 +413,9 @@ def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="a
             source_fps = get_video_fps(f)
 
     try:
-        w_crop, h_crop, w_final, h_final = calculate_crop_and_scale(w, h, method, scale_val, target_aspect)
+        w_crop, h_crop, w_final, h_final = calculate_crop_and_scale(
+            w, h, method, scale_val, target_aspect, keep_lower_resolution=keep_lower_resolution
+        )
     except ValueError as e:
         duration = time.perf_counter() - start_time
         return f.name, False, str(e), duration
@@ -640,6 +700,7 @@ def resize_media(paths, conv, console, get_char, get_input):
     strip_metadata = False
     fps = None
     keep_lower_fps = True
+    keep_lower_resolution = True
     video_count = sum(1 for f in files if f.suffix.lower() in VIDEO_EXTS)
     has_video = video_count > 0
 
@@ -647,7 +708,7 @@ def resize_media(paths, conv, console, get_char, get_input):
         if step == 1:
             console.print("\n[bold yellow]Select Resize Method:[/bold yellow]")
             console.print(" [bold cyan]1.[/bold cyan] By Percentage (e.g., 50%)")
-            console.print(" [bold cyan]2.[/bold cyan] By Target Height (e.g., 720px)")
+            console.print(" [bold cyan]2.[/bold cyan] By Resolution (e.g., 720p, 1080p, 4K)")
             console.print(" [bold cyan]3.[/bold cyan] By Dimensions (e.g., 800x600)")
             console.print(" [bold cyan]4.[/bold cyan] Skip")
             console.print(" [bold white]B[/bold white]. Back")
@@ -672,15 +733,8 @@ def resize_media(paths, conv, console, get_char, get_input):
                     get_char("\nPress any key to continue...")
                     continue
             elif method == '2':
-                h_str = get_input("\nEnter target height in pixels (e.g. 720): ")
-                try:
-                    scale_val = int(h_str)
-                    if scale_val <= 0:
-                        raise ValueError
-                except ValueError:
-                    console.print("[bold red]Invalid height.[/bold red]")
-                    get_char("\nPress any key to continue...")
-                    continue
+                step = "resolution"
+                continue
             elif method == '3':
                 dims_str = get_input("\nEnter target width and height (e.g. 800x600): ")
                 try:
@@ -704,6 +758,21 @@ def resize_media(paths, conv, console, get_char, get_input):
             else:
                 step = 2
 
+        elif step == "resolution":
+            status, val = prompt_resolution(
+                get_char_func=get_char,
+                get_input_func=get_input,
+                console_obj=console,
+            )
+            if status == "back":
+                step = 1
+                continue
+            if status == "invalid":
+                continue
+            method = 'r'
+            scale_val = val
+            step = 2
+
         elif step == 2:
             console.print("\n[bold yellow]Select Target Aspect Ratio:[/bold yellow]")
             console.print(" [bold cyan]1.[/bold cyan] 16:9 (Widescreen)")
@@ -715,7 +784,7 @@ def resize_media(paths, conv, console, get_char, get_input):
             
             target_aspect = get_char("\nSelect Option: ")
             if target_aspect.lower() == 'b':
-                step = 1
+                step = "resolution" if method == 'r' else 1
                 continue
             if target_aspect not in ('1', '2', '3', '4', '5'):
                 console.print(" [dim]Invalid choice[/dim]")
@@ -791,6 +860,7 @@ def resize_media(paths, conv, console, get_char, get_input):
             "in_place_unchanged": True,
             "cached_dims": dim_cache.get(f),
             "keep_lower_fps": keep_lower_fps,
+            "keep_lower_resolution": keep_lower_resolution,
         }
         if f in fps_probed:
             kwargs["cached_fps"] = fps_cache.get(f)

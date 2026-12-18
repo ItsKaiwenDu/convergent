@@ -2000,10 +2000,45 @@ class TestMCPSpecializedTools(unittest.TestCase):
             {"width": 100, "scale_percent": 50},
             {"height": 100, "scale_percent": 50},
             {"width": 100, "height": 200, "scale_percent": 50},
+            {"resolution": "720p", "width": 100},
+            {"resolution": "720p", "height": 100},
+            {"resolution": "720p", "scale_percent": 50},
         ):
             res = resize(file_path=str(img), **kwargs)
             self.assertFalse(res["success"])
             self.assertIn("Conflicting sizing parameters", res["error"])
+
+    def test_resize_media_resolution_parameter(self):
+        vid = self.dir_path / "clip.mp4"
+        vid.write_bytes(b"mp4")
+
+        with patch("modules.resize.resize_single_file", return_value=("clip.mp4", True, "", 0.05)) as mock_resize:
+            res_720 = resize(file_path=str(vid), resolution="720p")
+            self.assertTrue(res_720["success"])
+            self.assertEqual(mock_resize.call_args[1]["method"], "r")
+            self.assertEqual(mock_resize.call_args[1]["scale_val"], 720)
+            self.assertTrue(mock_resize.call_args[1]["keep_lower_resolution"])
+
+            res_4k = resize(file_path=str(vid), resolution="4K", keep_lower_resolution=False)
+            self.assertTrue(res_4k["success"])
+            self.assertEqual(mock_resize.call_args[1]["method"], "r")
+            self.assertEqual(mock_resize.call_args[1]["scale_val"], 2160)
+            self.assertFalse(mock_resize.call_args[1]["keep_lower_resolution"])
+
+            res_int = resize(file_path=str(vid), resolution=144)
+            self.assertTrue(res_int["success"])
+            self.assertEqual(mock_resize.call_args[1]["method"], "r")
+            self.assertEqual(mock_resize.call_args[1]["scale_val"], 144)
+
+            res_height = resize(file_path=str(vid), height=400)
+            self.assertTrue(res_height["success"])
+            self.assertEqual(mock_resize.call_args[1]["method"], "2")
+            self.assertEqual(mock_resize.call_args[1]["scale_val"], 400)
+
+        for bad_res in ("0p", "-720", "invalid", True, ""):
+            res_bad = resize(file_path=str(vid), resolution=bad_res)
+            self.assertFalse(res_bad["success"], f"Expected failure for resolution={bad_res!r}")
+            self.assertIn("resolution", res_bad["error"].lower())
 
     def test_strict_parameter_bounds_and_mode_validation(self):
         src = self.dir_path / "media.mp4"

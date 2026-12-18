@@ -166,6 +166,91 @@ class TestResizeCore(unittest.TestCase):
         self.assertEqual(rcmd.count("-vf"), 1)
         self.assertIn("scale=320:240,format=nv12,hwupload", rcmd[rcmd.index("-vf") + 1])
 
+    def test_parse_resolution(self):
+        self.assertEqual(resize.parse_resolution("4K"), 2160)
+        self.assertEqual(resize.parse_resolution("4k"), 2160)
+        self.assertEqual(resize.parse_resolution("uhd"), 2160)
+        self.assertEqual(resize.parse_resolution("2K"), 1440)
+        self.assertEqual(resize.parse_resolution("qhd"), 1440)
+        self.assertEqual(resize.parse_resolution("8k"), 4320)
+        self.assertEqual(resize.parse_resolution("FHD"), 1080)
+        self.assertEqual(resize.parse_resolution("HD"), 720)
+        self.assertEqual(resize.parse_resolution("sd"), 480)
+        self.assertEqual(resize.parse_resolution("144p"), 144)
+        self.assertEqual(resize.parse_resolution("1080P"), 1080)
+        self.assertEqual(resize.parse_resolution("720px"), 720)
+        self.assertEqual(resize.parse_resolution(" 720 p "), 720)
+        self.assertEqual(resize.parse_resolution("720"), 720)
+        self.assertEqual(resize.parse_resolution(720), 720)
+
+        for bad in (None, True, False, 0, -720, 720.5, "", "   ", "0p", "-1080p", "abc", "720.5p"):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
+                resize.parse_resolution(bad)
+
+    def test_calculate_crop_and_scale_short_edge_resolution(self):
+        # Landscape downscale
+        self.assertEqual(resize.calculate_crop_and_scale(3840, 2160, "r", 1080, "5"), (3840, 2160, 1920, 1080))
+        self.assertEqual(resize.calculate_crop_and_scale(1920, 1080, "r", "720p", "5"), (1920, 1080, 1280, 720))
+        self.assertEqual(resize.calculate_crop_and_scale(2560, 1080, "r", 720, "5"), (2560, 1080, 1707, 720))
+
+        # Portrait downscale (short edge is width)
+        self.assertEqual(resize.calculate_crop_and_scale(2160, 3840, "r", 1080, "5"), (2160, 3840, 1080, 1920))
+        self.assertEqual(resize.calculate_crop_and_scale(1080, 1920, "r", "720p", "5"), (1080, 1920, 720, 1280))
+        self.assertEqual(resize.calculate_crop_and_scale(900, 1200, "r", 720, "5"), (900, 1200, 720, 960))
+
+        # Square downscale
+        self.assertEqual(resize.calculate_crop_and_scale(2000, 2000, "r", 1080, "5"), (2000, 2000, 1080, 1080))
+        self.assertEqual(resize.calculate_crop_and_scale(1000, 1000, "r", 720, "5"), (1000, 1000, 720, 720))
+
+        # Cap-only default (keep_lower_resolution=True): files at or below target stay unchanged
+        self.assertEqual(resize.calculate_crop_and_scale(640, 360, "r", 720, "5"), (640, 360, 640, 360))
+        self.assertEqual(resize.calculate_crop_and_scale(1280, 720, "r", 720, "5"), (1280, 720, 1280, 720))
+        self.assertEqual(resize.calculate_crop_and_scale(720, 1280, "r", 720, "5"), (720, 1280, 720, 1280))
+        self.assertEqual(resize.calculate_crop_and_scale(500, 500, "r", 720, "5"), (500, 500, 500, 500))
+
+        # Explicit upscale (keep_lower_resolution=False)
+        self.assertEqual(
+            resize.calculate_crop_and_scale(640, 360, "r", 720, "5", keep_lower_resolution=False),
+            (640, 360, 1280, 720),
+        )
+        self.assertEqual(
+            resize.calculate_crop_and_scale(360, 640, "r", 720, "5", keep_lower_resolution=False),
+            (360, 640, 720, 1280),
+        )
+
+        # Aspect-ratio crop + short-edge resolution
+        self.assertEqual(resize.calculate_crop_and_scale(3840, 2160, "r", 720, "9:16"), (1215, 2160, 720, 1280))
+        self.assertEqual(resize.calculate_crop_and_scale(1920, 1080, "r", 720, "9:16"), (608, 1080, 608, 1080))
+        # 1920x1080 cropped to 9:16 rounds width to 608, so 720 * (1080 / 608) = 1278.95 -> 1279 (1280 after video make_even)
+        self.assertEqual(
+            resize.calculate_crop_and_scale(1920, 1080, "r", 720, "9:16", keep_lower_resolution=False),
+            (608, 1080, 720, 1279),
+        )
+
+    def test_resize_single_file_resolution_cap_and_portrait_ffmpeg(self):
+        small_vid = self.dir_path / "small.mp4"
+        small_vid.write_bytes(b"mp4")
+        with patch("modules.resize.get_video_dimensions", return_value=(640, 360)), \
+             patch("modules.resize.run_command") as mock_run:
+            _, ok, status, _ = resize.resize_single_file(
+                small_vid, method="r", scale_val=720, target_aspect="5", in_place_unchanged=True
+            )
+        self.assertTrue(ok)
+        self.assertEqual(status, "UNCHANGED_SAME_FILE")
+        mock_run.assert_not_called()
+
+        portrait_vid = self.dir_path / "vertical.mp4"
+        portrait_vid.write_bytes(b"mp4")
+        with patch("modules.resize.get_video_dimensions", return_value=(1080, 1920)), \
+             patch("modules.resize.get_video_encoder", return_value=("libx264", [], "")), \
+             patch("modules.resize.run_command", return_value=(True, "")) as mock_run:
+            _, ok, err, _ = resize.resize_single_file(
+                portrait_vid, method="r", scale_val=720, target_aspect="5"
+            )
+        self.assertTrue(ok, err)
+        cmd = mock_run.call_args[0][0]
+        self.assertIn("scale=720:1280", cmd[cmd.index("-vf") + 1])
+
 
 class TestResizeFPS(unittest.TestCase):
     def setUp(self):
@@ -417,8 +502,8 @@ class TestResizeFPS(unittest.TestCase):
 
             out_io = StringIO()
             test_console = Console(file=out_io, force_terminal=False)
-            chars = ["2", "5", "1", "2"]
-            inputs = ["120", ""]
+            chars = ["2", "7", "5", "1", "2"]
+            inputs = ["120p", ""]
 
             with patch("modules.resize.ensure_dependencies", return_value=True), \
                  patch("customs.console.console", test_console), \
@@ -908,6 +993,137 @@ class TestResizeInteractive(unittest.TestCase):
         self.assertIn("same file", out_io2.getvalue())
         self.assertFalse((self.dir_path / "noop_vid_resized.mov").exists())
         mock_post.assert_not_called()
+
+    def test_prompt_resolution_presets_custom_and_back(self):
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=False)
+
+        for key, expected in [
+            ("1", ("success", 2160)),
+            ("2", ("success", 1440)),
+            ("3", ("success", 1080)),
+            ("4", ("success", 720)),
+            ("5", ("success", 480)),
+            ("6", ("success", 360)),
+            ("b", ("back", None)),
+        ]:
+            res = console_mod.prompt_resolution(
+                get_char_func=lambda p="", k=key: k,
+                console_obj=test_console,
+            )
+            self.assertEqual(res, expected)
+
+        for custom_text, expected in [
+            ("144p", ("success", 144)),
+            ("4K", ("success", 2160)),
+            ("540", ("success", 540)),
+        ]:
+            res = console_mod.prompt_resolution(
+                get_char_func=lambda p="": "7",
+                get_input_func=lambda p="", t=custom_text: t,
+                console_obj=test_console,
+            )
+            self.assertEqual(res, expected)
+
+        with patch("time.sleep"):
+            self.assertEqual(
+                console_mod.prompt_resolution(
+                    get_char_func=lambda p="": "7",
+                    get_input_func=lambda p="": "not_a_res",
+                    console_obj=test_console,
+                ),
+                ("invalid", None),
+            )
+            self.assertEqual(
+                console_mod.prompt_resolution(
+                    get_char_func=lambda p="": "9",
+                    console_obj=test_console,
+                ),
+                ("invalid", None),
+            )
+
+        self.assertEqual(
+            console_mod.prompt_resolution(
+                get_char_func=lambda p="": "7",
+                get_input_func=lambda p="": "",
+                console_obj=test_console,
+            ),
+            ("invalid", None),
+        )
+        menu_text = out_io.getvalue()
+        self.assertIn("4K (2160p)", menu_text)
+        self.assertIn("1080p (Full HD)", menu_text)
+        self.assertIn("720p (HD)", menu_text)
+        self.assertIn("Custom", menu_text)
+
+    def test_resize_media_resolution_menu_and_back_navigation(self):
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=False)
+        img_file = self.dir_path / "photo_res.png"
+        img_file.touch()
+
+        # 2 (By Resolution) -> 3 (1080p) -> b (back to Resolution) -> b (back to Method)
+        # -> 2 (By Resolution) -> 4 (720p) -> 5 (Skip aspect) -> 2 (No strip metadata)
+        char_inputs = ["2", "3", "b", "b", "2", "4", "5", "2"]
+        text_inputs = [""]
+
+        with patch.object(resize, "get_image_dimensions", return_value=(1920, 1080)), \
+             patch.object(resize, "resize_single_file", return_value=("photo_res.png", True, "", 0.1)) as mock_resize, \
+             patch("customs.console.console", test_console), \
+             patch("customs.console.get_char", side_effect=lambda p="": char_inputs.pop(0)), \
+             patch("modules.resize.prompt_move_files"):
+            resize.resize_media(
+                [str(img_file)],
+                self.conv,
+                test_console,
+                get_char=lambda p="": char_inputs.pop(0),
+                get_input=lambda p="": text_inputs.pop(0),
+            )
+
+        mock_resize.assert_called_once()
+        self.assertEqual(mock_resize.call_args[0][1], "r")
+        self.assertEqual(mock_resize.call_args[0][2], 720)
+        self.assertTrue(mock_resize.call_args[1]["keep_lower_resolution"])
+        output = out_io.getvalue()
+        self.assertIn("By Resolution (e.g., 720p, 1080p, 4K)", output)
+        self.assertIn("Select Target Resolution:", output)
+
+    @unittest.skipUnless(bool(shutil.which("ffmpeg") and shutil.which("ffprobe")), "FFmpeg/ffprobe required")
+    def test_resize_media_mixed_orientations_and_cap_real_ffmpeg(self):
+        folder = self.dir_path / "mixed_res"
+        folder.mkdir()
+        _make_mp4(folder / "landscape_540.mp4", width=960, height=540, fps=30)
+        _make_mp4(folder / "portrait_540.mp4", width=540, height=960, fps=30)
+        _make_mp4(folder / "small_180.mp4", width=320, height=180, fps=30)
+
+        out_io = StringIO()
+        test_console = Console(file=out_io, force_terminal=False)
+        # 2 (By Resolution) -> 6 (360p) -> 5 (Skip aspect) -> 4 (Skip FPS, multi-video) -> 2 (No strip)
+        chars = ["2", "6", "5", "4", "2"]
+        inputs = [""]
+
+        with patch("modules.resize.ensure_dependencies", return_value=True), \
+             patch("customs.console.console", test_console), \
+             patch("customs.console.get_char", side_effect=lambda p="": chars.pop(0)), \
+             patch("modules.resize.prompt_move_files"):
+            ok = resize.resize_media(
+                [str(folder)],
+                self.conv,
+                test_console,
+                get_char=lambda p="": chars.pop(0),
+                get_input=lambda p="": inputs.pop(0),
+            )
+
+        self.assertTrue(ok)
+        land_out = folder / "landscape_540_resized.mp4"
+        port_out = folder / "portrait_540_resized.mp4"
+        small_out = folder / "small_180_resized.mp4"
+        self.assertTrue(land_out.exists())
+        self.assertTrue(port_out.exists())
+        self.assertFalse(small_out.exists())
+        self.assertEqual(resize.get_video_dimensions(land_out), (640, 360))
+        self.assertEqual(resize.get_video_dimensions(port_out), (360, 640))
+        self.assertIn("1 unchanged", out_io.getvalue())
 
 
 if __name__ == "__main__":

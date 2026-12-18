@@ -1764,6 +1764,8 @@ def resize(
     width: Optional[int] = None,
     height: Optional[int] = None,
     scale_percent: Optional[float] = None,
+    resolution: Optional[Union[str, int]] = None,
+    keep_lower_resolution: bool = True,
     aspect_ratio: Optional[Literal["16:9", "4:3", "1:1", "9:16"]] = None,
     fps: Optional[Union[int, float]] = None,
     keep_lower_fps: bool = True,
@@ -1780,6 +1782,8 @@ def resize(
         width: Target width in pixels (exact if height is also set, else proportional).
         height: Target height in pixels (proportional if width is omitted).
         scale_percent: Percentage scale (e.g. 50 for 50%, 200 for 200%).
+        resolution: Target YouTube-style resolution preset or short-edge pixels (e.g. '4K', '1440p', '1080p', '720p', '480p', '360p', '144p', or 720). Scales the shorter side proportionally so landscape 16:9 at 720p is 1280x720 and portrait 9:16 at 720p is 720x1280.
+        keep_lower_resolution: When True (default), cap resolution at target (files whose shorter edge is already at or below target stay unchanged). Set False to allow upscaling.
         aspect_ratio: Aspect ratio crop ('16:9', '4:3', '1:1', '9:16').
         fps: Target FPS for video files.
         keep_lower_fps: When True (default), cap FPS at target (videos at or below target FPS stay unchanged). Set False to force upsampling.
@@ -1787,7 +1791,7 @@ def resize(
         strip_metadata: Strip EXIF/IPTC metadata. Default False.
         overwrite: Overwrite existing destination file. Default True.
     """
-    from modules.resize import SUPPORTED_RESIZE_EXTS, VIDEO_EXTS, resize_single_file
+    from modules.resize import SUPPORTED_RESIZE_EXTS, VIDEO_EXTS, parse_resolution, resize_single_file
     full_path = Path(os.path.expanduser(file_path)).resolve()
     if not full_path.exists():
         return {"success": False, "error": f"File not found: {file_path}"}
@@ -1803,13 +1807,14 @@ def resize(
         width is None
         and height is None
         and scale_percent is None
+        and resolution is None
         and aspect_ratio is None
         and fps is None
         and not strip_metadata
     ):
         return {
             "success": False,
-            "error": "No operation specified. Provide at least one of: width, height, scale_percent, aspect_ratio, fps, or strip_metadata=True.",
+            "error": "No operation specified. Provide at least one of: width, height, scale_percent, resolution, aspect_ratio, fps, or strip_metadata=True.",
         }
 
     if width is not None:
@@ -1833,12 +1838,22 @@ def resize(
                 return {"success": False, "error": f"Invalid scale_percent: {scale_percent}. Must be greater than 0."}
         except (ValueError, TypeError):
             return {"success": False, "error": f"Invalid scale_percent: {scale_percent}."}
-    if scale_percent is not None and (width is not None or height is not None):
+    resolution_val = None
+    if resolution is not None:
+        try:
+            resolution_val = parse_resolution(resolution)
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
+    sizing_modes = sum([
+        scale_percent is not None,
+        resolution is not None,
+        (width is not None or height is not None),
+    ])
+    if sizing_modes > 1:
         return {
             "success": False,
             "error": (
-                "Conflicting sizing parameters: 'scale_percent' cannot be combined with 'width' or 'height'. "
-                "Provide either 'scale_percent' for proportional scaling or 'width'/'height' for pixel dimensions."
+                "Conflicting sizing parameters: provide only one of 'scale_percent', 'resolution', or 'width'/'height'."
             ),
         }
     if aspect_ratio is not None and aspect_ratio not in ("16:9", "4:3", "1:1", "9:16"):
@@ -1876,6 +1891,9 @@ def resize(
     elif width is not None and height is None:
         method = 'w'
         scale_val = int(width)
+    elif resolution_val is not None:
+        method = 'r'
+        scale_val = resolution_val
     elif scale_percent is not None:
         method = '1'
         scale_val = float(scale_percent)
@@ -1893,6 +1911,7 @@ def resize(
             target_aspect=target_aspect,
             fps=fps,
             keep_lower_fps=keep_lower_fps,
+            keep_lower_resolution=keep_lower_resolution,
             strip_metadata=strip_metadata,
             output_path=output_path,
         )
