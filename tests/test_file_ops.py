@@ -691,7 +691,7 @@ class TestCompressAndDecompress(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertEqual(res_dir, out_dir.resolve())
         cmd = mock_cmd.call_args[0][0]
-        self.assertEqual(cmd[:3], ["tar", "--zstd", "-xf"])
+        self.assertEqual(cmd[:3], ["tar", "--use-compress-program=zstd -d -T0", "-xf"])
 
         with patch("tarfile.open", side_effect=RuntimeError("no zstd")), \
              patch("shutil.which", return_value="/usr/bin/tar"), \

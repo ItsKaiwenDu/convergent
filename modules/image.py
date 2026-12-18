@@ -150,6 +150,37 @@ def _convert_image_in_process(
     return False, ""
 
 
+def _is_animated_gif(source: Path) -> bool:
+    """Return True if source is a multi-frame animated GIF."""
+    if source.suffix.lower() != ".gif":
+        return False
+    pil = _get_pil()
+    if pil is not None:
+        Image, _ = pil
+        try:
+            with Image.open(source) as im:
+                return bool(getattr(im, "is_animated", False) or getattr(im, "n_frames", 1) > 1)
+        except Exception:
+            pass
+    # Lightweight GIF87a/89a graphic-control/image-descriptor frame count fallback
+    try:
+        data = source.read_bytes()
+        if not data.startswith((b"GIF87a", b"GIF89a")):
+            return False
+        # Count Image Separator bytes (0x2C) conservatively only via ImageMagick if available
+        magick = which_cached("magick", shutil.which)
+        if magick:
+            res = subprocess.run(
+                [magick, "identify", "-format", "%n\n", str(source)],
+                capture_output=True, text=True, timeout=10,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return int(res.stdout.strip().splitlines()[0]) > 1
+    except Exception:
+        pass
+    return False
+
+
 def _magick_input_arg(source: Path, target_upper: str) -> str:
     """Select primary frame [0] when converting multi-image containers to single-frame targets."""
     if target_upper in _SINGLE_FRAME_TARGETS or source.suffix.lower() in _PRIMARY_FRAME_SOURCES:
@@ -299,8 +330,19 @@ def convert_image(source, target_ext, strip_metadata=False):
     
     res, err = False, ""
     try:
+        # Preserve all frames for animated GIF -> GIF (never route through single-frame sips)
+        if source.suffix.lower() == ".gif" and target_upper == "GIF" and _is_animated_gif(source):
+            if has_magick:
+                cmd = [cmd_name, str(source)]
+                if strip_metadata:
+                    cmd.extend(_MAGICK_STRIP_FLAGS)
+                cmd.append(str(output))
+                res, err = run_command(cmd)
+            else:
+                res, err = False, "ImageMagick is required to convert animated GIFs without losing frames."
+
         # SVG conversion with high quality density and transparency flattening settings
-        if source.suffix.lower() == ".svg":
+        elif source.suffix.lower() == ".svg":
             if target_upper in ("JPG", "BMP"):
                 # For JPG/BMP, since they do not support transparency, flatten on a clean white background
                 base_flags = [cmd_name, "-density", "300", "-background", "white"]

@@ -387,7 +387,7 @@ def split_pdf(
             return out_directory
         return None
 
-    elif chosen_mode in ('3', 'parts', 'n_parts', 'split_parts'):
+    elif chosen_mode in ('3', 'parts', 'n_parts', 'num_parts', 'split_parts'):
         if interactive:
             num_str = get_input("Number of PDFs: ")
             try:
@@ -564,9 +564,12 @@ def split_video(
         out_directory = path_obj.parent / f"{path_obj.stem}_split"
     out_directory.mkdir(parents=True, exist_ok=True)
 
-    def _run_split_segment(seek_args, out_file):
+    def _run_split_segment(seek_args, out_file, output_args=None):
         if not accurate:
-            cmd = ["ffmpeg"] + seek_args + ["-i", str(path_obj), "-c", "copy", "-y", "-loglevel", "error", str(out_file)]
+            cmd = ["ffmpeg"] + seek_args + ["-i", str(path_obj)]
+            if output_args:
+                cmd += output_args
+            cmd += ["-c", "copy", "-y", "-loglevel", "error", str(out_file)]
             return run_command(cmd)
         target_ext = out_ext.lstrip(".").upper()
         encoder, extra_flags, _ = get_video_encoder(target_ext, hwaccel)
@@ -575,17 +578,25 @@ def split_video(
             extra_flags = ["-pix_fmt", "yuv420p"]
         pre_input_flags, extra_vf_filters, post_flags = get_hwaccel_cmd_parts(encoder, extra_flags)
         audio_codec = "libopus" if target_ext == "WEBM" else "aac"
-        cmd = ["ffmpeg"] + pre_input_flags + seek_args + ["-i", str(path_obj)]
+        map_flags = ["-map", "0:v", "-map", "0:a?"]
+        sub_flags = ["-map", "0:s?", "-c:s", "copy"] if target_ext == "MKV" else ["-sn"]
+        cmd = ["ffmpeg"] + pre_input_flags + seek_args + ["-i", str(path_obj)] + map_flags
         if extra_vf_filters:
             cmd += ["-vf", ",".join(extra_vf_filters)]
-        cmd += ["-c:v", encoder] + post_flags + ["-c:a", audio_codec, "-y", "-loglevel", "error", str(out_file)]
+        cmd += ["-c:v", encoder] + post_flags + ["-c:a", audio_codec] + sub_flags
+        if output_args:
+            cmd += output_args
+        cmd += ["-y", "-loglevel", "error", str(out_file)]
         ok, err = run_command(apply_ffmpeg_thread_limit(cmd))
         if not ok and encoder != "libx264" and target_ext != "WEBM":
             fallback_cmd = [
-                "ffmpeg", *seek_args, "-i", str(path_obj),
+                "ffmpeg", *seek_args, "-i", str(path_obj), *map_flags,
                 "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac",
-                "-y", "-loglevel", "error", str(out_file),
+                *sub_flags,
             ]
+            if output_args:
+                fallback_cmd += output_args
+            fallback_cmd += ["-y", "-loglevel", "error", str(out_file)]
             return run_command(apply_ffmpeg_thread_limit(fallback_cmd))
         return ok, err
     
@@ -633,8 +644,9 @@ def split_video(
         for i in range(num_segments):
             start = i * split_interval
             out_file = out_directory / f"part_{i+1:03d}{out_ext}"
-            seek = ["-ss", str(start), "-t", str(split_interval)]
-            tasks.append((i + 1, f"Part {i+1}", lambda s=seek, o=out_file: _run_split_segment(s, o), out_file))
+            seek = ["-ss", str(start)]
+            out_args = ["-t", str(split_interval)]
+            tasks.append((i + 1, f"Part {i+1}", lambda s=seek, o=out_file, oa=out_args: _run_split_segment(s, o, oa), out_file))
         any_success = _run_split_tasks_parallel(
             tasks,
             interactive=interactive,
@@ -664,9 +676,14 @@ def split_video(
         tasks = []
         for idx, (start, end) in enumerate(time_ranges, 1):
             out_file = out_directory / f"part_{idx}_{int(start)}-{int(end)}{out_ext}"
-            seek = ["-ss", str(start), "-to", str(end)]
+            if accurate:
+                seek = ["-ss", str(start)]
+                out_args = ["-t", str(max(0.0, float(end) - float(start)))]
+            else:
+                seek = ["-ss", str(start), "-to", str(end)]
+                out_args = None
             label = f"Part {idx} ({format_seconds(start)} to {format_seconds(end)})"
-            tasks.append((idx, label, lambda s=seek, o=out_file: _run_split_segment(s, o), out_file))
+            tasks.append((idx, label, lambda s=seek, o=out_file, oa=out_args: _run_split_segment(s, o, oa), out_file))
         any_success = _run_split_tasks_parallel(
             tasks,
             interactive=interactive,
@@ -680,7 +697,7 @@ def split_video(
             return out_directory
         return None
 
-    elif chosen_mode in ('3', 'parts', 'n_parts', 'split_parts'):
+    elif chosen_mode in ('3', 'parts', 'n_parts', 'num_parts', 'split_parts'):
         if interactive:
             num_str = get_input("Number of parts: ")
             try:
@@ -724,8 +741,9 @@ def split_video(
         for i in range(parts_count):
             start = i * split_interval
             out_file = out_directory / f"part_{i+1:03d}{out_ext}"
-            seek = ["-ss", str(start), "-t", str(split_interval)]
-            tasks.append((i + 1, f"Part {i+1}", lambda s=seek, o=out_file: _run_split_segment(s, o), out_file))
+            seek = ["-ss", str(start)]
+            out_args = ["-t", str(split_interval)]
+            tasks.append((i + 1, f"Part {i+1}", lambda s=seek, o=out_file, oa=out_args: _run_split_segment(s, o, oa), out_file))
         any_success = _run_split_tasks_parallel(
             tasks,
             interactive=interactive,
@@ -856,7 +874,7 @@ def split_audio(
             return out_directory
         return None
 
-    elif chosen_mode in ('3', 'parts', 'n_parts', 'split_parts'):
+    elif chosen_mode in ('3', 'parts', 'n_parts', 'num_parts', 'split_parts'):
         if interactive:
             num_str = get_input("Number of parts: ")
             try:

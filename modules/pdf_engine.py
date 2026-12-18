@@ -109,14 +109,16 @@ def get_pdf_page_count_fast(path, *, allow_subprocess: bool = True) -> int:
         try:
             reader = pypdf.PdfReader(path_str)
             if reader.is_encrypted:
+                decrypted = False
                 try:
-                    reader.decrypt("")
+                    decrypted = bool(reader.decrypt(""))
                 except Exception:
-                    pass
-            if not reader.is_encrypted:
-                n = len(reader.pages)
-                if n > 0:
-                    return n
+                    decrypted = False
+                if not decrypted:
+                    raise RuntimeError("Encrypted PDF")
+            n = len(reader.pages)
+            if n > 0:
+                return n
         except Exception:
             pass
 

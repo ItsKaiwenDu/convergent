@@ -773,25 +773,27 @@ def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="a
             extra_flags = ["-pix_fmt", "yuv420p"]
         pre_input_flags, extra_vf_filters, post_flags = get_hwaccel_cmd_parts(encoder, extra_flags)
         all_filters = filters + extra_vf_filters
-        cmd = ["ffmpeg"] + pre_input_flags + ["-i", str(f)]
+        map_flags = ["-map", "0:v", "-map", "0:a?"]
+        sub_flags = ["-map", "0:s?", "-c:s", "copy"] if video_ext == "MKV" else []
+        cmd = ["ffmpeg"] + pre_input_flags + ["-i", str(f)] + map_flags
         if all_filters:
             cmd += ["-vf", ",".join(all_filters)]
         if fps_needed:
             cmd += ["-r", str(fps)]
         if strip_metadata:
             cmd += ["-map_metadata", "-1"]
-        cmd += ["-c:v", encoder] + post_flags + ["-c:a", "copy", "-y", "-loglevel", "error", str(actual_output)]
+        cmd += ["-c:v", encoder] + post_flags + ["-c:a", "copy"] + sub_flags + ["-y", "-loglevel", "error", str(actual_output)]
         success, error = run_command(apply_ffmpeg_thread_limit(cmd))
 
         if not success and encoder != "libx264" and video_ext != "WEBM":
-            fallback_cmd = ["ffmpeg", "-i", str(f)]
+            fallback_cmd = ["ffmpeg", "-i", str(f)] + map_flags
             if filters:
                 fallback_cmd += ["-vf", ",".join(filters)]
             if fps_needed:
                 fallback_cmd += ["-r", str(fps)]
             if strip_metadata:
                 fallback_cmd += ["-map_metadata", "-1"]
-            fallback_cmd += ["-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "copy", "-y", "-loglevel", "error", str(actual_output)]
+            fallback_cmd += ["-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "copy"] + sub_flags + ["-y", "-loglevel", "error", str(actual_output)]
             success, error = run_command(apply_ffmpeg_thread_limit(fallback_cmd))
     elif is_pdf:
         if which_cached("gs", shutil.which):

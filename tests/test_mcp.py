@@ -173,7 +173,7 @@ class TestMCPFormatListingAndSchemas(unittest.TestCase):
             )
             self.assertEqual(
                 by_name["compress"].inputSchema["properties"]["format"]["enum"],
-                ["ZIP", "TAR", "TAR.GZ", "TAR.BZ2", "TAR.XZ", "7Z", "RAR"],
+                ["ZIP", "TAR", "TAR.GZ", "TAR.BZ2", "TAR.XZ", "TAR.ZST", "7Z", "RAR"],
             )
             self.assertEqual(
                 by_name["split"].inputSchema["properties"]["frame_format"]["enum"],

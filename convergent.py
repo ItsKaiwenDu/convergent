@@ -509,6 +509,7 @@ def handle_compress(conv, paths, console, get_char, get_input, time):
     console.print(" [bold cyan]4.[/bold cyan] tar.gz")
     console.print(" [bold cyan]5.[/bold cyan] tar.xz")
     console.print(" [bold cyan]6.[/bold cyan] zip")
+    console.print(" [bold cyan]7.[/bold cyan] tar.zst")
     console.print(" [bold white]B[/bold white]. Back")
     fmt_choice = get_char("\nSelect Option: ")
     
@@ -522,6 +523,7 @@ def handle_compress(conv, paths, console, get_char, get_input, time):
         "TAR.GZ" if fmt_choice == '4' else
         "TAR.XZ" if fmt_choice == '5' else
         "ZIP" if fmt_choice == '6' else
+        "TAR.ZST" if fmt_choice == '7' else
         None
     )
     if not target_fmt:
@@ -591,8 +593,18 @@ def handle_decompress(conv, paths, console, get_char, get_input, flush_stdin, cl
             if not ensure_dependencies(req_deps, interactive=True, install=conv.install_deps):
                 return False
         workers = get_optimal_workers(len(paths))
+        from customs.run_command import CURRENT_CHILD_THREADS, compute_child_thread_limit
+        import contextvars
+        child_threads = compute_child_thread_limit(workers)
+
+        def _decomp_worker(p):
+            ctx = contextvars.copy_context()
+            if child_threads is not None:
+                ctx.run(CURRENT_CHILD_THREADS.set, child_threads)
+            return ctx.run(conv.decompress, p, out_dir)
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            initial_results = list(executor.map(lambda p: conv.decompress(p, out_dir), paths))
+            initial_results = list(executor.map(_decomp_worker, paths))
     else:
         initial_results = [conv.decompress(p, out_dir) for p in paths]
 
@@ -848,6 +860,10 @@ def main():
     if args.install_deps:
         set_stderr_mode(True)
 
+    if args.jobs is not None and args.jobs <= 0:
+        console.print("[bold red]Error: --jobs must be a positive integer (>= 1).[/bold red]")
+        sys.exit(1)
+
     if args.cache_ttl is not None:
         os.environ["CONVERGENT_CACHE_TTL_DAYS"] = str(args.cache_ttl)
 
@@ -951,7 +967,7 @@ def main():
         if is_stdout_req:
             set_stderr_mode(True)
 
-        is_ocr = source_fmt in ("JPG", "PNG", "HEIC", "WEBP", "PDF") and target_fmt in ("TXT", "MD", "DOCX")
+        is_ocr = source_fmt in ("JPG", "PNG", "HEIC", "WEBP", "TIF", "PDF") and target_fmt in ("TXT", "MD", "DOCX")
         is_stt = args.stt or (target_fmt in ("TXT", "SRT", "VTT", "MD") and source_fmt in ("MP3", "WAV", "M4A", "FLAC", "AAC", "OGG", "MP4", "MOV", "MKV", "WEBM", "AVI"))
 
         success = file_process.process_stream(
@@ -994,7 +1010,7 @@ def main():
             sys.exit(1)
             
         paths = clean_paths(args.path)
-        is_ocr = source_fmt in ("JPG", "PNG", "HEIC", "WEBP", "PDF") and target_fmt in ("TXT", "MD", "DOCX")
+        is_ocr = source_fmt in ("JPG", "PNG", "HEIC", "WEBP", "TIF", "PDF") and target_fmt in ("TXT", "MD", "DOCX")
         is_stt = args.stt or (target_fmt in ("TXT", "SRT", "VTT", "MD") and source_fmt in ("MP3", "WAV", "M4A", "FLAC", "AAC", "OGG", "MP4", "MOV", "MKV", "WEBM", "AVI"))
         failed_details = []
         skipped_out_list = []

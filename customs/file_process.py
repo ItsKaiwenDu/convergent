@@ -122,7 +122,7 @@ FORMAT_REGISTRY = [
     FormatDef("JPG", "2", ["PNG", "WEBP", "PDF", "TIF", "BMP", "HEIC", "HEIF", "AVIF", "TXT", "MD", "DOCX"], "convert_image"),
     FormatDef("PNG", "2", ["JPG", "WEBP", "PDF", "TIF", "BMP", "HEIC", "HEIF", "AVIF", "TXT", "MD", "DOCX"], "convert_image"),
     FormatDef("SVG", "2", ["JPG", "PNG", "WEBP", "PDF", "TIF", "BMP", "HEIC", "HEIF", "AVIF"], "convert_image"),
-    FormatDef("TIF", "2", ["JPG", "PNG", "WEBP", "PDF", "BMP", "HEIC", "HEIF", "AVIF"], "convert_image"),
+    FormatDef("TIF", "2", ["JPG", "PNG", "WEBP", "PDF", "BMP", "HEIC", "HEIF", "AVIF", "TXT", "MD", "DOCX"], "convert_image"),
     FormatDef("WEBP", "2", ["JPG", "PNG", "PDF", "TIF", "BMP", "HEIC", "HEIF", "AVIF", "TXT", "MD", "DOCX"], "convert_image"),
 
     # Video Category ("3")
@@ -285,6 +285,9 @@ def process_single_file(conv, f, target_format, fps=None, bitrate=None, md_pdf_m
                         return f.name, False, f"Failed to stage input file: {e}", time.perf_counter() - start_time
                     
                     staged_out = get_expected_output_path(staged_input, target_format)
+                    staged_extra_kwargs = dict(extra_kwargs)
+                    if ocr and source_fmt == "PDF" and target_format == "PDF":
+                        staged_extra_kwargs["allow_overwrite_source"] = True
                     success, error = handler(
                         staged_input,
                         target_format,
@@ -298,7 +301,7 @@ def process_single_file(conv, f, target_format, fps=None, bitrate=None, md_pdf_m
                         language=language,
                         hwaccel=hwaccel,
                         dpi=dpi,
-                        **extra_kwargs
+                        **staged_extra_kwargs
                     )
                     if is_current_request_cancelled():
                         return f.name, False, "Operation cancelled.", time.perf_counter() - start_time
@@ -714,10 +717,18 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
 
         console.print(f"[bold cyan]Found {num_files} files to convert...[/bold cyan]")
         
-        if not jobs:
+        if jobs is None:
             is_stt_batch = bool(stt) or (target_format in ("TXT", "SRT", "VTT", "MD") and any(f.suffix.lower() in {".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg", ".mp4", ".mov", ".mkv", ".webm", ".avi"} for f in files))
             is_gpu_video = (not is_stt_batch) and (hwaccel != "none") and (target_format in ("MP4", "MOV", "MKV", "AVI"))
             jobs = get_optimal_workers(len(files), is_gpu_heavy=is_gpu_video, is_stt=is_stt_batch)
+        else:
+            try:
+                jobs = int(jobs)
+            except (TypeError, ValueError):
+                jobs = 0
+            if jobs <= 0:
+                console.print("[bold red]Error: --jobs must be a positive integer (>= 1).[/bold red]")
+                return []
             
         success_count = 0
         fail_count = 0

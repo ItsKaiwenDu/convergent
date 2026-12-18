@@ -485,7 +485,9 @@ def _write_ciimage(
         else:
             model = bridge.cg.CGColorSpaceGetModel(cs)  # 0=monochrome, 1=RGB
             is_extended = bool(bridge.cg.CGColorSpaceUsesExtendedRange(cs))
-            if is_extended or model not in (0, 1):
+            # writeHEIF/writePNG/writeTIFF use kCIFormatRGBA8, which fails with error 2
+            # on monochrome (model == 0) colorspaces; promote those targets to RGB.
+            if is_extended or model not in (0, 1) or (model == 0 and target_upper != "JPG"):
                 fallback_name = (
                     bridge.k_cs_p3
                     if (has_hdr and bridge.k_cs_p3)

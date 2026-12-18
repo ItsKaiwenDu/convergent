@@ -122,7 +122,7 @@ def _normalize_pdf_image_format(v: Any) -> Any:
 def _normalize_compress_format(v: Any) -> Any:
     if isinstance(v, str):
         fmt = v.strip().upper().lstrip(".")
-        return {"TGZ": "TAR.GZ", "TBZ2": "TAR.BZ2", "TXZ": "TAR.XZ"}.get(fmt, fmt)
+        return {"TGZ": "TAR.GZ", "TBZ2": "TAR.BZ2", "TXZ": "TAR.XZ", "TZST": "TAR.ZST"}.get(fmt, fmt)
     return v
 
 
@@ -1590,18 +1590,18 @@ def split(
 def compress(
     file_paths: List[str],
     output_name: str = "archive.zip",
-    format: Annotated[Literal["ZIP", "TAR", "TAR.GZ", "TAR.BZ2", "TAR.XZ", "7Z", "RAR"], BeforeValidator(_normalize_compress_format)] = "ZIP",
+    format: Annotated[Literal["ZIP", "TAR", "TAR.GZ", "TAR.BZ2", "TAR.XZ", "TAR.ZST", "7Z", "RAR"], BeforeValidator(_normalize_compress_format)] = "ZIP",
     password: Optional[str] = None,
     output_dir: Optional[str] = None,
     overwrite: bool = True,
 ) -> Dict[str, Any]:
     """
-    Compress files or directories into an archive (ZIP, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, 7Z, RAR).
+    Compress files or directories into an archive (ZIP, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, 7Z, RAR).
 
     Args:
         file_paths: List of file or folder paths to compress.
-        output_name: Resulting archive filename (e.g. 'archive.zip', 'backup.tar.gz').
-        format: Archive format ('ZIP', 'TAR', 'TAR.GZ', 'TAR.BZ2', 'TAR.XZ', '7Z', 'RAR'). Default 'ZIP'.
+        output_name: Resulting archive filename (e.g. 'archive.zip', 'backup.tar.gz', 'backup.tar.zst').
+        format: Archive format ('ZIP', 'TAR', 'TAR.GZ', 'TAR.BZ2', 'TAR.XZ', 'TAR.ZST', '7Z', 'RAR'). Default 'ZIP'.
         password: Optional encryption password for ZIP, 7Z, or RAR archives.
         output_dir: Destination directory for archive.
         overwrite: Overwrite existing destination archive file. Default True.
@@ -1631,6 +1631,8 @@ def compress(
         fmt = "TAR.BZ2"
     elif fmt == "TXZ":
         fmt = "TAR.XZ"
+    elif fmt == "TZST":
+        fmt = "TAR.ZST"
 
     try:
         success, message, archive_path = conv.compress(
@@ -1665,7 +1667,7 @@ def decompress(
     overwrite: bool = True,
 ) -> Dict[str, Any]:
     """
-    Extract an archive file (ZIP, TAR.GZ, TGZ, TAR.BZ2, TAR.XZ, 7Z, RAR).
+    Extract an archive file (ZIP, TAR.GZ, TGZ, TAR.BZ2, TAR.XZ, TAR.ZST, TZST, 7Z, RAR).
 
     Args:
         archive_path: Path to archive file to extract.

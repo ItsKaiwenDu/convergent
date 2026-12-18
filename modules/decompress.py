@@ -5,7 +5,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 from typing import List, Optional, Tuple
-from customs.run_command import run_command, run_command_output, send_to_trash, which_cached
+from customs.run_command import CURRENT_CHILD_THREADS, run_command, run_command_output, send_to_trash, which_cached
 
 COMPOUND_ARCHIVE_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst")
 
@@ -83,18 +83,20 @@ def decompress(path, output_dir=None, password=None):
         elif ext.endswith(".tar.xz") or ext.endswith(".txz"):
             std_cmd = ["tar", "-xJf", str(path_obj), "-C", str(output_dir)]
             if which_cached("xz", shutil.which):
-                cmd_env = os.environ.copy()
-                cmd_env.setdefault("XZ_OPT", "-T0")
-                cmd = ["tar", "--use-compress-program=xz -d", "-xf", str(path_obj), "-C", str(output_dir)]
+                child_threads = CURRENT_CHILD_THREADS.get()
+                t_flag = f"-T{child_threads}" if child_threads is not None else "-T0"
+                cmd = ["tar", f"--use-compress-program=xz -d {t_flag}", "-xf", str(path_obj), "-C", str(output_dir)]
                 fallback_cmd = std_cmd
             else:
                 cmd = std_cmd
         elif ext.endswith(".tar.zst") or ext.endswith(".tzst"):
-            cmd_env = os.environ.copy()
-            cmd_env.setdefault("ZSTD_NBTHREADS", "0")
-            cmd = ["tar", "--zstd", "-xf", str(path_obj), "-C", str(output_dir)]
+            child_threads = CURRENT_CHILD_THREADS.get()
+            t_flag = f"-T{child_threads}" if child_threads is not None else "-T0"
             if which_cached("zstd", shutil.which):
-                fallback_cmd = ["tar", "--use-compress-program=zstd -d", "-xf", str(path_obj), "-C", str(output_dir)]
+                cmd = ["tar", f"--use-compress-program=zstd -d {t_flag}", "-xf", str(path_obj), "-C", str(output_dir)]
+                fallback_cmd = ["tar", "--zstd", "-xf", str(path_obj), "-C", str(output_dir)]
+            else:
+                cmd = ["tar", "--zstd", "-xf", str(path_obj), "-C", str(output_dir)]
         else:
             cmd = ["tar", "-xf", str(path_obj), "-C", str(output_dir)]
     elif ext.endswith(".7z"):

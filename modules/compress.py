@@ -162,16 +162,16 @@ def compress(paths, output_name, format_choice, password=None, output_dir=None, 
         elif format_choice == "TAR.XZ":
             std_cmd = ["tar", "-cJf", str(tmp_output), "--"] + rel_paths
             if which_cached("xz", shutil.which):
-                cmd = ["tar", "--use-compress-program=xz", "-cf", str(tmp_output), "--"] + rel_paths
-                tar_extra_env["XZ_OPT"] = "-T0"
+                # Pass -T0 explicitly: bsdtar strips env vars (XZ_OPT) when spawning compress programs
+                cmd = ["tar", "--use-compress-program=xz -T0", "-cf", str(tmp_output), "--"] + rel_paths
                 fallback_cmd = std_cmd
             else:
                 cmd = std_cmd
         elif format_choice == "TAR.ZST":
             std_cmd = ["tar", "--zstd", "-cf", str(tmp_output), "--"] + rel_paths
-            tar_extra_env["ZSTD_NBTHREADS"] = "0"
             if which_cached("zstd", shutil.which):
-                cmd = ["tar", "--use-compress-program=zstd", "-cf", str(tmp_output), "--"] + rel_paths
+                # Pass -T0 explicitly: bsdtar strips ZSTD_NBTHREADS, and zstd 1.5.7 treats ZSTD_NBTHREADS=0 as ~1 thread
+                cmd = ["tar", "--use-compress-program=zstd -T0", "-cf", str(tmp_output), "--"] + rel_paths
                 fallback_cmd = std_cmd
             else:
                 cmd = std_cmd

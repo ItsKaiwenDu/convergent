@@ -418,8 +418,8 @@ class TestMultiCoreArchives(unittest.TestCase):
 
         self.assertTrue(ok, err)
         self.assertTrue(str(arch).endswith(".tar.xz"))
-        self.assertIn("--use-compress-program=xz", comp_calls[0][0])
-        self.assertEqual(comp_calls[0][1]["XZ_OPT"], "-T0")
+        self.assertIn("--use-compress-program=xz -T0", comp_calls[0][0])
+        self.assertNotIn("XZ_OPT", comp_calls[0][1])
 
         dec_calls = []
         orig_dec_run = decompress.run_command
@@ -433,8 +433,8 @@ class TestMultiCoreArchives(unittest.TestCase):
             ok_d, err_d, _ = decompress.decompress(str(arch), output_dir=str(out_dir))
 
         self.assertTrue(ok_d, err_d)
-        self.assertIn("--use-compress-program=xz -d", dec_calls[0][0])
-        self.assertEqual(dec_calls[0][1]["XZ_OPT"], "-T0")
+        self.assertIn("--use-compress-program=xz -d -T0", dec_calls[0][0])
+        self.assertIsNone(dec_calls[0][1])
         self.assertEqual((out_dir / "data_xz.txt").read_text(encoding="utf-8"), payload)
 
     @unittest.skipUnless(bool(shutil.which("tar") and shutil.which("zstd")), "tar and zstd required")
@@ -455,8 +455,8 @@ class TestMultiCoreArchives(unittest.TestCase):
 
         self.assertTrue(ok, err)
         self.assertTrue(str(arch).endswith(".tar.zst"))
-        self.assertIn("--use-compress-program=zstd", comp_calls[0][0])
-        self.assertEqual(comp_calls[0][1]["ZSTD_NBTHREADS"], "0")
+        self.assertIn("--use-compress-program=zstd -T0", comp_calls[0][0])
+        self.assertNotIn("ZSTD_NBTHREADS", comp_calls[0][1])
 
         out_dir = self.dir_path / "out_zst"
         ok_d, err_d, _ = decompress.decompress(str(arch), output_dir=str(out_dir))

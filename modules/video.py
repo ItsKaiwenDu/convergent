@@ -130,6 +130,8 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
                     "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
                     "-map", "0:v", "-map", "0:a?",
                 ]
+                if target_upper == "MKV":
+                    copy_cmd += ["-map", "0:s?"]
                 if target_upper == "MP4" and "hevc" in v_codecs:
                     copy_cmd += ["-tag:v", "hvc1"]
                 copy_cmd += ["-c", "copy", str(output)]
@@ -141,9 +143,14 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
                     "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
                     "-map", "0:v", "-map", "0:a?",
                 ]
+                if target_upper == "MKV":
+                    hybrid_cmd += ["-map", "0:s?"]
                 if target_upper == "MP4" and "hevc" in v_codecs:
                     hybrid_cmd += ["-tag:v", "hvc1"]
-                hybrid_cmd += ["-c:v", "copy", "-c:a", "aac", str(output)]
+                hybrid_cmd += ["-c:v", "copy", "-c:a", "aac"]
+                if target_upper == "MKV":
+                    hybrid_cmd += ["-c:s", "copy"]
+                hybrid_cmd += [str(output)]
                 hybrid_ok, _ = run_command(apply_ffmpeg_thread_limit(hybrid_cmd))
                 if hybrid_ok:
                     return True, ""
@@ -174,11 +181,14 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
 
         pre_input_flags, extra_vf_filters, post_flags = get_hwaccel_cmd_parts(encoder, extra_flags)
 
+        map_flags = ["-map", "0:v", "-map", "0:a?"]
+        sub_flags = ["-map", "0:s?", "-c:s", "copy"] if target_upper == "MKV" else []
+
         def _build_transcode_cmd(enc, pre_f, vf_f, post_f, a_codec):
-            t_cmd = ["ffmpeg"] + pre_f + ["-i", str(source), "-y", "-loglevel", "error"]
+            t_cmd = ["ffmpeg"] + pre_f + ["-i", str(source), "-y", "-loglevel", "error"] + map_flags
             if vf_f:
                 t_cmd += ["-vf", ",".join(vf_f)]
-            t_cmd += ["-c:v", enc] + post_f + ["-c:a", a_codec]
+            t_cmd += ["-c:v", enc] + post_f + ["-c:a", a_codec] + sub_flags
             if fps:
                 t_cmd += ["-r", str(fps)]
             if bitrate:
@@ -200,18 +210,24 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
                 return True, ""
             return False, err_retry
 
-        # Hardware transcode failed; fallback to software libx264 (with AAC audio)
+        # Hardware transcode failed; fallback to software libx264 (preserving audio stream copy when possible)
         if encoder != "libx264":
-            fallback_cmd = [
-                "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
-                "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac",
-            ]
-            if fps:
-                fallback_cmd += ["-r", str(fps)]
-            if bitrate:
-                fallback_cmd += ["-b:v", str(bitrate)]
-            fallback_cmd.append(str(output))
-            success_fb, err_fb = run_command(apply_ffmpeg_thread_limit(fallback_cmd))
+            def _build_sw_fallback(a_codec):
+                fb_cmd = [
+                    "ffmpeg", "-i", str(source), "-y", "-loglevel", "error", *map_flags,
+                    "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", a_codec,
+                    *sub_flags,
+                ]
+                if fps:
+                    fb_cmd += ["-r", str(fps)]
+                if bitrate:
+                    fb_cmd += ["-b:v", str(bitrate)]
+                fb_cmd.append(str(output))
+                return apply_ffmpeg_thread_limit(fb_cmd)
+
+            success_fb, err_fb = run_command(_build_sw_fallback(audio_codec_flag))
+            if not success_fb and can_copy_audio:
+                success_fb, err_fb = run_command(_build_sw_fallback("aac"))
             if success_fb:
                 return True, ""
             return False, f"Hardware encoding failed ({err}); software fallback also failed ({err_fb})"

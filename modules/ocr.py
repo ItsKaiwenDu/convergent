@@ -636,43 +636,87 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
                     temp_md.unlink()
                     
         elif target_ext == "PDF":
-            temp_md = source.with_suffix(".temp_ocr.md")
-            try:
-                with open(temp_md, "w", encoding="utf-8") as f:
-                    f.write(combined_text)
-                
-                # Try typst first
-                if which_cached("typst", shutil.which):
-                    result = subprocess.run(
-                        ["typst", "compile", str(temp_md), str(output)],
-                        capture_output=True,
-                        text=True
+            if source.suffix.lower() == ".pdf" and not kwargs.get("allow_overwrite_source", False):
+                try:
+                    same_pdf = source.resolve() == output.resolve()
+                except OSError:
+                    same_pdf = str(source) == str(output)
+                if same_pdf:
+                    return (
+                        False,
+                        "Refusing to overwrite input PDF in-place during OCR-to-PDF conversion. "
+                        "Specify a different output path.",
                     )
-                    if result.returncode == 0:
-                        return True, ""
-                
-                # Fallback to pandoc with typst/default engines
+
+            temp_txt = None
+            temp_typ = None
+            temp_pdf = None
+            try:
+                fd_txt, temp_txt_path = tempfile.mkstemp(suffix="_ocr.txt")
+                os.close(fd_txt)
+                temp_txt = Path(temp_txt_path)
+                temp_txt.write_text(combined_text, encoding="utf-8")
+
+                fd_pdf, temp_pdf_path = tempfile.mkstemp(suffix="_ocr.pdf", dir=str(output.parent))
+                os.close(fd_pdf)
+                temp_pdf = Path(temp_pdf_path)
+
+                def _typst_escape_string(text: str) -> str:
+                    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+                # 1. Prefer Pandoc with explicit `-f plain` so raw OCR text (e.g. `<tag>`, `#`, `$`)
+                #    is rendered literally instead of parsed as Markdown/HTML.
                 if which_cached("pandoc", shutil.which):
                     result = subprocess.run(
-                        ["pandoc", str(temp_md), "-o", str(output), "--pdf-engine=typst"],
+                        ["pandoc", "-f", "plain", str(temp_txt), "-o", str(temp_pdf), "--pdf-engine=typst"],
                         capture_output=True,
-                        text=True
+                        text=True,
                     )
-                    if result.returncode == 0:
+                    if result.returncode == 0 and temp_pdf.exists() and temp_pdf.stat().st_size > 0:
+                        os.replace(str(temp_pdf), str(output))
+                        temp_pdf = None
                         return True, ""
-                        
+
+                # 2. Typst fallback using quoted string literals (never raw .md markup)
+                if which_cached("typst", shutil.which):
+                    fd_typ, temp_typ_path = tempfile.mkstemp(suffix="_ocr.typ")
+                    os.close(fd_typ)
+                    temp_typ = Path(temp_typ_path)
+                    paragraphs = combined_text.split("\n\n") if combined_text else [""]
+                    typ_lines = ["#set page(margin: 0.85in)", "#set text(size: 11pt)", ""]
+                    for para in paragraphs:
+                        lines = para.splitlines() or [""]
+                        body = " + linebreak() + ".join(f'"{_typst_escape_string(line)}"' for line in lines)
+                        typ_lines.append(f"#({body})")
+                        typ_lines.append("")
+                    temp_typ.write_text("\n".join(typ_lines), encoding="utf-8")
                     result = subprocess.run(
-                        ["pandoc", str(temp_md), "-o", str(output)],
+                        ["typst", "compile", str(temp_typ), str(temp_pdf)],
                         capture_output=True,
-                        text=True
+                        text=True,
                     )
-                    if result.returncode == 0:
+                    if result.returncode == 0 and temp_pdf.exists() and temp_pdf.stat().st_size > 0:
+                        os.replace(str(temp_pdf), str(output))
+                        temp_pdf = None
                         return True, ""
-                        
+
+                # 3. Last resort: Pandoc `-f plain` with default PDF engine
+                if which_cached("pandoc", shutil.which):
+                    result = subprocess.run(
+                        ["pandoc", "-f", "plain", str(temp_txt), "-o", str(temp_pdf)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if result.returncode == 0 and temp_pdf.exists() and temp_pdf.stat().st_size > 0:
+                        os.replace(str(temp_pdf), str(output))
+                        temp_pdf = None
+                        return True, ""
+
                 return False, "Failed to compile PDF. Typst or Pandoc (with a PDF engine) is required."
             finally:
-                if temp_md.exists():
-                    temp_md.unlink()
+                for p in (temp_txt, temp_typ, temp_pdf):
+                    if p is not None and p.exists():
+                        p.unlink(missing_ok=True)
                     
         return False, f"Unsupported target format: {target_ext}"
     except Exception as e:

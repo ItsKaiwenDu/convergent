@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from customs.file_process import get_convergent_tmp_dir, is_ignored_system_file
 from customs.console import console, get_input, get_char, prompt_paths, clean_paths, prompt_destination, flush_stdin
-from customs.run_command import run_command, send_to_trash, which_cached
+from customs.run_command import get_last_command_stderr, get_last_command_stdout, run_command, send_to_trash, which_cached
 from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
 from modules.pdf_engine import get_pdf_page_count_fast, merge_pdfs_fast
 
@@ -414,9 +414,29 @@ def combine_pdfs(paths, output_path=None, interactive=True):
 
     tmp_dest = dest_path.parent / f".tmp_{uuid.uuid4().hex[:8]}_{dest_path.name}"
     success, error = merge_pdfs_fast(pdf_files, tmp_dest)
-    if not (success and tmp_dest.exists()):
+    is_encrypted_error = "encrypted pdf" in (error or "").lower()
+    if not (success and tmp_dest.exists()) and not is_encrypted_error:
         cmd = ["gs", "-dNOPAUSE", "-sDEVICE=pdfwrite", f"-sOUTPUTFILE={tmp_dest}", "-dBATCH"] + [str(f) for f in pdf_files]
         success, error = run_command(cmd)
+        if success:
+            gs_diag = f"{get_last_command_stderr()}\n{get_last_command_stdout()}".lower()
+            if any(marker in gs_diag for marker in (
+                "requires a password",
+                "password for access",
+                "incorrect password",
+                "couldn't initialise file",
+                "cannot decrypt",
+            )):
+                success = False
+                error = "Encrypted or unreadable PDF encountered during merge."
+            elif tmp_dest.exists():
+                input_counts = [get_pdf_page_count_fast(f, allow_subprocess=False) for f in pdf_files]
+                if all(c > 0 for c in input_counts):
+                    merged_count = get_pdf_page_count_fast(tmp_dest, allow_subprocess=False)
+                    expected_count = sum(input_counts)
+                    if 0 < merged_count < expected_count:
+                        success = False
+                        error = f"Ghostscript merged {merged_count} of {expected_count} expected pages; aborting to avoid silent data loss."
     if success and tmp_dest.exists():
         try:
             shutil.move(str(tmp_dest), str(dest_path))

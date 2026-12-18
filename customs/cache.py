@@ -47,7 +47,6 @@ CREATE TABLE IF NOT EXISTS entries (
     out_ino INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_src_path ON entries(src_path);
-CREATE INDEX IF NOT EXISTS idx_last_accessed ON entries(last_accessed_at);
 CREATE TABLE IF NOT EXISTS cache_meta (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -257,10 +256,23 @@ class CacheManager:
                     except Exception:
                         pass
             try:
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_last_accessed ON entries(last_accessed_at);"
+                )
+            except Exception:
+                pass
+            try:
                 self.conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
             except Exception:
                 pass
             self.conn.commit()
+        else:
+            try:
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_last_accessed ON entries(last_accessed_at);"
+                )
+            except Exception:
+                pass
 
         # Opportunistic prune on startup (at most once per 24 hours)
         try:
