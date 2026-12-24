@@ -32,7 +32,7 @@ Common issues and fixes, organized from daily usage to specific subsystems and s
 | **No audio in converted video or audio extraction fails** | 1. Check whether the source video actually contains an audio stream.<br>2. Ensure `ffmpeg` is installed (`make check`). |
 | **Resizing or FPS change produces distorted video** | 1. Keep aspect ratio locked unless you intentionally want a crop or stretch.<br>2. Use standard FPS values (e.g., `24`, `30`, `60`) supported by the target container. |
 | **Video conversion is slow** | 1. Ensure hardware acceleration is working (`ffmpeg -hwaccels`).<br>2. On Apple Silicon Macs, VideoToolbox is used automatically when available. |
-| **Whisper Speech-to-Text fails** | 1. Install `whisper.cpp` via `brew install whisper-cpp`.<br>2. Re-run with `--install-deps` (or approve the prompt in `make start`) to download models into `~/.cache/convergent/models/`. |
+| **Whisper Speech-to-Text fails** | 1. Install `whisper.cpp` via `brew install whisper-cpp`.<br>2. Re-run with `--install-deps` (or approve the prompt in `make start`) to download models into `~/.cache/convergent/models/`.<br>3. If using `make npu on`, CoreML ANE acceleration requires a source-built `whisper-cli` (`python3 -m customs.npu on --build`) and companion `.mlmodelc` encoders; Convergent automatically falls back to Metal GPU if unavailable or if a CoreML run fails. |
 
 ## Archives & MCP
 

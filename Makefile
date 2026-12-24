@@ -6,7 +6,17 @@
 PYTHON = python3
 SCRIPT = convergent.py
 
-.PHONY: start init update check shortcut quick-action mcp-setup mcp-config cache cache-clear test reset uninstall help
+.PHONY: start init update check shortcut quick-action npu mcp-setup mcp-config cache cache-clear test reset uninstall help
+
+# Allow positional arg for `make npu [on|off]` without turning on/off into permanent targets
+ifeq (npu,$(firstword $(MAKECMDGOALS)))
+  NPU_ARG := $(wordlist 2,$(words $(MAKECMDGOALS)),$(MAKECMDGOALS))
+  NPU_DUMMY_GOALS := $(filter-out -%,$(NPU_ARG))
+  ifneq ($(NPU_DUMMY_GOALS),)
+    .PHONY: $(NPU_DUMMY_GOALS)
+    $(foreach goal,$(NPU_DUMMY_GOALS),$(eval $(goal):;@:))
+  endif
+endif
 
 start: ## Run the converter
 	$(PYTHON) $(SCRIPT) $(ARGS)
@@ -32,6 +42,12 @@ quick-action: ## Add or delete a Finder Quick Action (macOS)
 		echo "Quick Actions are macOS only."; exit 1; \
 	fi
 	@$(PYTHON) customs/quick_action.py --repo "$(CURDIR)"
+
+npu: ## Toggle Apple Neural Engine mode (macOS Apple Silicon): make npu [on|off]
+	@if [ "$$(uname)" != "Darwin" ] || [ "$$(uname -m)" != "arm64" ]; then \
+		echo "NPU (Apple Neural Engine) mode is only available on Apple Silicon MacBooks."; exit 1; \
+	fi
+	@$(PYTHON) -m customs.npu $(NPU_ARG)
 
 mcp-setup: ## Install optional MCP server support
 	$(PYTHON) -m pip install -r requirements-mcp.txt

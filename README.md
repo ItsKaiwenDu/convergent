@@ -69,6 +69,7 @@ See [EXAMPLE_USAGE.md](EXAMPLE_USAGE.md#user-makefile-examples) for examples.
 | `make check` | Check which conversion tools are installed |
 | `make shortcut` | Add or delete a clickable `.command` desktop shortcut for one-click access |
 | `make quick-action` | Add or delete a Finder right-click Quick Action on macOS (create a shortcut via `make start` → `+` first) |
+| `make npu [on/off]` | Show or toggle Apple Neural Engine (NPU) mode on Apple Silicon MacBooks (default: `off`; affects Vision OCR compute preference and opt-in CoreML Whisper STT encoder only — VideoToolbox and CoreImage stay unchanged) |
 | `make help` | Show all available Makefile commands |
 
 ### Automation & Maintenance
@@ -122,8 +123,8 @@ For automated workflows, pass arguments using `ARGS`. CLI batches never prompt; 
 | **Documents** | `PDF`, `DOCX`, `PPTX`, `RTF`, `HTML`, `MD`, `TXT` | Pandoc, Typst, LibreOffice, and Ghostscript layout fidelity |
 | **Archives** | `ZIP`, `TAR`, `TAR.GZ`, `TAR.BZ2`, `TAR.XZ`, `7Z`, `RAR` | 7-Zip, tar, and rar compression/extraction with optional password protection |
 | **Resize** | `JPG`, `PNG`, `HEIC`, `MP4`, `MOV`, `PDF` | Percentage scaling, resolution presets (4K, 1440p, 1080p, 720p, 480p, 360p, custom), exact dimensions, aspect-ratio crop (16:9, 4:3, 1:1, 9:16), bicubic PDF downsampling |
-| **OCR** | `JPG`, `PNG`, `HEIC`, `WEBP`, `PDF` → `TXT`, `MD`, `DOCX` | Local text extraction via native Apple Vision Framework (macOS) or Tesseract |
-| **Speech-to-Text** | `MP3`, `WAV`, `M4A`, `FLAC`, `AAC`, `OGG`, `MP4`, `MOV`, `MKV`, `WEBM`, `AVI` → `TXT`, `SRT`, `VTT`, `MD` | Local `whisper.cpp` Metal-accelerated transcription models (`base`, `tiny`, `small`, `turbo`) |
+| **OCR** | `JPG`, `PNG`, `HEIC`, `WEBP`, `PDF` → `TXT`, `MD`, `DOCX` | Local text extraction via zero-dependency native Apple Vision (macOS `ctypes`, prefers ANE when `make npu on`) or Tesseract fallback |
+| **Speech-to-Text** | `MP3`, `WAV`, `M4A`, `FLAC`, `AAC`, `OGG`, `MP4`, `MOV`, `MKV`, `WEBM`, `AVI` → `TXT`, `SRT`, `VTT`, `MD` | Local `whisper.cpp` Metal-accelerated transcription models (`base`, `tiny`, `small`, `turbo`); optional CoreML ANE encoder when `make npu on` |
 | **Combine & Split** | `PDF`, `DOCX`, `PPTX`, `MP4`, `MP3`, `GIF`, `TXT` | Multi-file concatenation, interactive page reordering, chapter/interval splitting |
 
 ## MCP

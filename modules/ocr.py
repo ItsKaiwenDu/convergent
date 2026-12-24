@@ -21,16 +21,21 @@ from customs.run_command import (
     run_command_output,
     which_cached,
 )
-from modules import pdf_engine
+from modules import macos_vision, pdf_engine
 
-# Defer heavy PyObjC imports until _ocr_macos_native is actually invoked;
-# check availability cheaply via find_spec so HAS_MACOS_VISION stays a plain bool
-# compatible with unittest.mock.patch("modules.ocr.HAS_MACOS_VISION", ...).
+# Prefer zero-dependency ctypes Vision bridge on macOS, falling back to PyObjC
+# if installed. Keep HAS_MACOS_VISION as a plain bool compatible with
+# unittest.mock.patch("modules.ocr.HAS_MACOS_VISION", ...).
 HAS_MACOS_VISION = (
     sys.platform == "darwin"
-    and importlib.util.find_spec("objc") is not None
-    and importlib.util.find_spec("Foundation") is not None
-    and importlib.util.find_spec("Vision") is not None
+    and (
+        macos_vision.is_available()
+        or (
+            importlib.util.find_spec("objc") is not None
+            and importlib.util.find_spec("Foundation") is not None
+            and importlib.util.find_spec("Vision") is not None
+        )
+    )
 )
 
 _VISION_LOCK = threading.Lock()
@@ -727,7 +732,19 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
 
 def _ocr_macos_native(image_path: Path) -> str:
     if not HAS_MACOS_VISION:
-        raise ImportError("pyobjc-framework-Vision is not installed. Run 'pip install pyobjc-framework-Vision'")
+        raise ImportError("macOS Vision is unavailable (install pyobjc-framework-Vision on unsupported setups)")
+
+    prefer_ane = False
+    try:
+        from customs.npu import get_npu_enabled
+        prefer_ane = get_npu_enabled()
+    except Exception:
+        prefer_ane = False
+
+    if macos_vision.is_available():
+        return macos_vision.recognize_text(
+            image_path, accurate=True, prefer_ane=prefer_ane
+        )
 
     objc, NSURL, VNImageRequestHandler, VNRecognizeTextRequest = _load_macos_vision()
 

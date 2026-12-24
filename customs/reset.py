@@ -78,8 +78,9 @@ def collect_reset_targets(
         for suffix in ("", "-wal", "-shm"):
             add_target(Path(str(db_base) + suffix), "Conversion cache")
 
-    # 2. Hardware acceleration probe cache
+    # 2. Hardware acceleration probe cache & user preferences
     add_target(home_dir / ".convergent_hwcache.json", "Hardware accel cache")
+    add_target(home_dir / ".convergent_config.json", "User preferences")
 
     # 3. Custom shortcuts, launcher tracker & failed batch state
     add_target(home_dir / ".convergent_shortcuts.json", "Custom shortcuts")
@@ -97,9 +98,10 @@ def collect_reset_targets(
             pass
     add_target(launchers_file, "Desktop shortcuts")
 
-    # 4. Convergent app data / temp directories & Whisper STT model cache
+    # 4. Convergent app data / temp directories, Whisper STT model cache & optional CoreML build
     add_target(home_dir / ".convergent", "App temp data")
     add_target(home_dir / ".cache" / "convergent", "Downloaded STT models")
+    add_target(home_dir / ".local" / "share" / "convergent" / "whisper-coreml", "CoreML Whisper binary")
     add_target(sys_tmp / "convergent_tmp", "Temp files")
     add_target(repo_dir / ".convergent_tmp", "Temp files")
 
