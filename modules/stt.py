@@ -1,10 +1,4 @@
-"""
-Speech-to-Text (STT) Module for Convergent
-
-High-performance, local-first audio/video transcription utility.
-Uses whisper.cpp / whisper-cli with local GGML model caching and FFmpeg audio preprocessing.
-Zero heavy runtime dependencies (no PyTorch required).
-"""
+"""Transcribe local media using FFmpeg and cached whisper.cpp models."""
 
 import os
 import stat
@@ -15,7 +9,7 @@ import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Tuple, Optional, List, Dict
+from typing import Tuple, Optional
 from customs import npu as npu_config
 from customs.run_command import (
     CURRENT_CHILD_THREADS,
@@ -26,10 +20,8 @@ from customs.run_command import (
     which_cached,
 )
 
-# Local model cache directory
 MODELS_DIR = Path.home() / ".cache" / "convergent" / "models"
 
-# Standard GGML Whisper model download URLs
 MODEL_URLS = {
     "tiny": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
     "mini": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
@@ -42,7 +34,6 @@ MODEL_URLS = {
     "large": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
 }
 
-# Approximate file sizes for display
 MODEL_SIZES = {
     "tiny": "~75 MB",
     "mini": "~75 MB",
@@ -55,7 +46,7 @@ MODEL_SIZES = {
     "large": "~1.5 GB",
 }
 
-# Pre-compiled CoreML encoder archives (Apple Neural Engine, opt-in via `make npu on`)
+# Optional CoreML encoders for Apple Neural Engine.
 COREML_ENCODER_URLS = {
     "tiny": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-encoder.mlmodelc.zip",
     "mini": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-encoder.mlmodelc.zip",
@@ -80,7 +71,6 @@ COREML_ENCODER_SIZES = {
     "large": "~1.2 GB",
 }
 
-# User-friendly display names for STT models
 MODEL_DISPLAY_NAMES = {
     "base": "base (~142MB, daily use)",
     "standard": "base (~142MB, daily use)",
@@ -327,7 +317,6 @@ def find_whisper_binary() -> Optional[str]:
         if found:
             return found
 
-    # Additional standard locations on macOS / Linux
     custom_paths = [
         "/opt/homebrew/bin/whisper-cli",
         "/opt/homebrew/bin/whisper-cpp",
@@ -360,7 +349,6 @@ def get_model_path(model_name: str = "base", auto_download: bool = True) -> Path
     if model_path.exists() and model_path.stat().st_size > 1024 * 1024:
         return model_path
 
-    # Check common system whisper.cpp model locations
     alt_locations = [
         Path.home() / ".cache" / "whisper" / model_filename,
         Path("/opt/homebrew/share/whisper-cpp/models") / model_filename,
@@ -466,7 +454,6 @@ def convert_audio_to_text(
 
     temp_wav = None
     temp_out_dir = None
-    temp_out_prefix = None
     try:
         temp_wav = extract_audio_for_stt(source)
         temp_out_dir = Path(tempfile.mkdtemp(prefix="convergent_stt_out_"))
@@ -488,7 +475,6 @@ def convert_audio_to_text(
 
         active_binary = coreml_binary if use_coreml else (metal_binary or coreml_binary)
 
-        # Determine output flags based on target_ext
         base_args = [
             "-m", str(model_path),
             "-f", str(temp_wav),
@@ -521,7 +507,6 @@ def convert_audio_to_text(
                     pass
 
         success, err_msg = run_command([active_binary] + base_args)
-        # If CoreML (ANE) run fails, fall back cleanly to standard Metal GPU whisper-cli.
         if (
             not success
             and not is_current_request_cancelled()
@@ -583,7 +568,6 @@ def convert_audio_to_text(
             if not generated_txt.exists():
                 return False, f"Whisper failed to produce MD output{err_detail}"
 
-            # Compose a formatted Markdown transcript with title & content
             content = ""
             with open(generated_txt, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read().strip()

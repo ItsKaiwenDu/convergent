@@ -7,7 +7,7 @@ import unittest
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from customs import npu as npu_mod
 from customs.reset import collect_reset_targets, reset_convergent

@@ -82,7 +82,6 @@ def _convert_image_in_process(
     if source.suffix.lower() in _IN_PROCESS_SKIP_SOURCES:
         return False, f"Source {source.suffix} skipped by in-process path"
 
-    # 1. pyvips (libvips C library, fastest if installed)
     pyvips = _get_pyvips()
     if pyvips is not None:
         try:
@@ -108,7 +107,6 @@ def _convert_image_in_process(
                 except Exception:
                     pass
 
-    # 2. Pillow (PIL.Image)
     pil = _get_pil()
     if pil is not None:
         Image, ImageOps = pil
@@ -117,7 +115,7 @@ def _convert_image_in_process(
             with Image.open(source) as im:
                 if getattr(im, "is_animated", False):
                     return False, "Animated image skipped"
-                # Force pixel decode so truncated/dummy bytes in tests fall back cleanly
+                # Decode eagerly so corrupt or truncated inputs fall back cleanly.
                 im.load()
                 icc_profile = im.info.get("icc_profile")
                 im = ImageOps.exif_transpose(im)
@@ -162,12 +160,10 @@ def _is_animated_gif(source: Path) -> bool:
                 return bool(getattr(im, "is_animated", False) or getattr(im, "n_frames", 1) > 1)
         except Exception:
             pass
-    # Lightweight GIF87a/89a graphic-control/image-descriptor frame count fallback
     try:
         data = source.read_bytes()
         if not data.startswith((b"GIF87a", b"GIF89a")):
             return False
-        # Count Image Separator bytes (0x2C) conservatively only via ImageMagick if available
         magick = which_cached("magick", shutil.which)
         if magick:
             res = subprocess.run(
@@ -200,10 +196,6 @@ def required_dependencies(source_format, target_format, strip_metadata=False, **
             return []
     return ["imagemagick"]
 
-
-def convert_heic(source, target_ext, strip_metadata=False):
-    """Converts HEIC/HEIF image files by delegating to convert_image."""
-    return convert_image(source, target_ext, strip_metadata=strip_metadata)
 
 def _read_jpeg_exif_orientation(source: Path):
     """Read EXIF Orientation tag (1-8) directly from JPEG APP1 header."""
@@ -243,7 +235,7 @@ def _read_jpeg_exif_orientation(source: Path):
                         pos = ifd0_offset + 2 + i * 12
                         if pos + 12 > len(tiff):
                             break
-                        tag, _typ, _cnt, val_off = struct.unpack(endian + "HHII", tiff[pos : pos + 12])
+                        tag = struct.unpack_from(endian + "H", tiff, pos)[0]
                         if tag == 0x0112:
                             orient = struct.unpack(endian + "H", tiff[pos + 8 : pos + 10])[0]
                             return orient if 1 <= orient <= 8 else None
@@ -330,7 +322,7 @@ def convert_image(source, target_ext, strip_metadata=False):
     
     res, err = False, ""
     try:
-        # Preserve all frames for animated GIF -> GIF (never route through single-frame sips)
+        # sips would discard the remaining frames.
         if source.suffix.lower() == ".gif" and target_upper == "GIF" and _is_animated_gif(source):
             if has_magick:
                 cmd = [cmd_name, str(source)]
@@ -341,14 +333,11 @@ def convert_image(source, target_ext, strip_metadata=False):
             else:
                 res, err = False, "ImageMagick is required to convert animated GIFs without losing frames."
 
-        # SVG conversion with high quality density and transparency flattening settings
         elif source.suffix.lower() == ".svg":
             if target_upper in ("JPG", "BMP"):
-                # For JPG/BMP, since they do not support transparency, flatten on a clean white background
                 base_flags = [cmd_name, "-density", "300", "-background", "white"]
                 post_flags = ["-alpha", "remove", "-alpha", "off"]
             else:
-                # For formats supporting transparency (PNG, WEBP, PDF), maintain transparent background
                 base_flags = [cmd_name, "-density", "300", "-background", "none"]
                 post_flags = []
             if strip_metadata:
@@ -365,7 +354,7 @@ def convert_image(source, target_ext, strip_metadata=False):
                     "(Hint: system/Freetype font missing for SVG <text>; install system fonts or rasterize/outline text in the SVG.)"
                 )
 
-        # Prefer macOS CoreImage / ImageIO for supported raster targets (preserves ICC profiles & HDR gain maps)
+        # CoreImage preserves ICC profiles and HDR gain maps.
         elif (
             sys.platform == "darwin"
             and target_upper in macos_image.SUPPORTED_TARGETS
@@ -375,7 +364,6 @@ def convert_image(source, target_ext, strip_metadata=False):
                 source, output, target_upper, strip_metadata=strip_metadata
             )
 
-        # In-process raster fast path (pyvips -> Pillow) for formats/platforms not handled by CoreImage
         if source.suffix.lower() != ".svg" and not res:
             ok_ip, err_ip = _convert_image_in_process(
                 source, output, target_upper, strip_metadata=strip_metadata
@@ -385,7 +373,6 @@ def convert_image(source, target_ext, strip_metadata=False):
             elif err_ip and not err:
                 err = err_ip
 
-        # Fallback on macOS: sips / ImageMagick when CoreImage did not handle the conversion
         if source.suffix.lower() != ".svg" and not res and sys.platform == "darwin" and which_cached("sips", shutil.which):
             sips_targets = {
                 "JPG": "jpeg",
@@ -398,7 +385,6 @@ def convert_image(source, target_ext, strip_metadata=False):
             is_raw = source.suffix.lower() in (".arw", ".dng")
             magick_src = _magick_input_arg(source, target_upper)
             if is_raw and (target_upper not in sips_targets or (strip_metadata and has_magick)):
-                # Convert raw to temp PNG first using sips, then use magick to convert PNG to target
                 temp_png = source.with_suffix(".temp.png")
                 try:
                     success, sips_err = run_command(["sips", "-s", "format", "png", str(source), "--out", str(temp_png)])
@@ -416,7 +402,6 @@ def convert_image(source, target_ext, strip_metadata=False):
             elif target_upper in sips_targets and not strip_metadata:
                 orient_flags = _get_sips_orientation_flags(source)
                 if orient_flags and has_magick and not is_raw:
-                    # Bake EXIF rotation into pixels cleanly without stripping metadata
                     cmd = [cmd_name, magick_src, "-auto-orient", str(output)]
                     res, err = run_command(cmd)
                 else:
@@ -428,7 +413,6 @@ def convert_image(source, target_ext, strip_metadata=False):
                     if res and (not output.exists() or output.stat().st_size == 0):
                         res, err = False, err or f"sips produced no valid output for {source.name}."
                     elif not res and has_magick and not is_raw:
-                        # Fallback to ImageMagick if sips fails
                         cmd = [cmd_name, magick_src, "-auto-orient", str(output)]
                         res, err = run_command(cmd)
             else:

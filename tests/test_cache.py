@@ -62,7 +62,7 @@ class TestCache(unittest.TestCase):
 
     def test_fingerprint_large_file(self):
         large_file = self.dir_path / "large.bin"
-        file_size = PARTIAL_THRESHOLD + 1024 * 1024  # 11MB
+        file_size = PARTIAL_THRESHOLD + 1024 * 1024
         with open(large_file, "wb") as f:
             f.write(b"A" * HEAD_TAIL_SIZE)
             f.seek(file_size - 100)

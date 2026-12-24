@@ -5,7 +5,7 @@ import re
 import uuid
 import shutil
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 from customs.run_command import is_current_request_cancelled, run_command, send_to_trash, which_cached
 from modules import pdf_engine
 
@@ -74,7 +74,6 @@ def _render_pdf_with_fitz(
     staging_dir: Path,
     target_ext: str,
     dpi_val: int,
-    total_pages: int,
 ) -> Tuple[bool, str]:
     """Render PDF pages in parallel using PyMuPDF (fitz)."""
     fitz = pdf_engine._get_fitz()
@@ -147,17 +146,14 @@ def _render_pdf_with_fitz(
     return True, ""
 
 
-def _assemble_chunks(chunk_files_lists: List[List[Path]], staging_dir: Path, target_ext: str) -> List[Path]:
+def _assemble_chunks(chunk_files_lists: List[List[Path]], staging_dir: Path, target_ext: str) -> None:
     """Move chunked output files sequentially into staging_dir/page_%03d.<ext>."""
-    assembled: List[Path] = []
     idx = 1
     for files in chunk_files_lists:
         for f in files:
             dest = staging_dir / f"page_{idx:03d}.{target_ext}"
             os.replace(str(f), str(dest))
-            assembled.append(dest)
             idx += 1
-    return assembled
 
 
 def _render_pdf_with_mutool(
@@ -370,7 +366,6 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
     resolved_src = path_obj.resolve()
 
     try:
-        # Fast in-process page count (zero subprocesses); returns 0 for corrupt/dummy test PDFs
         total_pages = pdf_engine.get_pdf_page_count_fast(resolved_src, allow_subprocess=False)
         try_fast_renderers = total_pages > 0 or (
             not pdf_engine.has_in_process_pdf_library() and resolved_src.stat().st_size >= 64
@@ -379,15 +374,13 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
         success = False
         error = ""
 
-        # 1. PyMuPDF (fitz) parallel in-process rendering
-        if try_fast_renderers and not success and not is_current_request_cancelled():
-            ok_fitz, err_fitz = _render_pdf_with_fitz(resolved_src, staging_dir, target_ext, dpi_val, total_pages)
+        if try_fast_renderers and not is_current_request_cancelled():
+            ok_fitz, err_fitz = _render_pdf_with_fitz(resolved_src, staging_dir, target_ext, dpi_val)
             if ok_fitz:
                 success = True
             elif err_fitz:
                 error = err_fitz
 
-        # 2. MuPDF CLI (`mutool draw`, parallel when >= 4 pages)
         if try_fast_renderers and not success and not is_current_request_cancelled():
             ok_mutool, err_mutool = _render_pdf_with_mutool(resolved_src, staging_dir, target_ext, dpi_val, total_pages)
             if ok_mutool:
@@ -395,7 +388,6 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
             elif err_mutool:
                 error = err_mutool
 
-        # 3. Poppler (`pdftoppm`, parallel when >= 4 pages)
         if try_fast_renderers and not success and not is_current_request_cancelled():
             ok_ppm, err_ppm = _render_pdf_with_pdftoppm(resolved_src, staging_dir, target_ext, dpi_val, total_pages)
             if ok_ppm:
@@ -403,7 +395,6 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
             elif err_ppm:
                 error = err_ppm
 
-        # 4. Parallel Ghostscript (`gs`) for larger PDFs (>= 8 pages)
         if not success and total_pages >= 8 and not is_current_request_cancelled():
             ok_pgs, err_pgs = _render_pdf_with_parallel_gs(resolved_src, staging_dir, target_ext, device, dpi_val, total_pages)
             if ok_pgs:
@@ -411,7 +402,6 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
             elif err_pgs:
                 error = err_pgs
 
-        # 5. Single-process Ghostscript fallback (small PDFs, unknown page counts, or fallback)
         if not success and not is_current_request_cancelled():
             output_pattern = staging_dir / f"page_%03d.{target_ext}"
             cmd = [
@@ -434,13 +424,12 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
         if success:
             new_pages = sorted(list(staging_dir.glob(f"page_*.{target_ext}")), key=_natural_sort_key)
             if new_pages:
-                # Pre-validate all target destinations before deleting or moving anything
+                # Check every destination before moving any existing page.
                 for p in new_pages:
                     target_p = output_dir / p.name
                     if target_p.is_dir() or target_p.is_symlink():
                         return False, f"Destination conflict: '{target_p}' is an existing directory or symlink."
 
-                # Staging backup of existing page files for rollback protection
                 old_pages = [f for f in output_dir.glob(f"page_*.{target_ext}") if f.is_file()]
                 backup_dir = staging_dir / "old_backup"
                 backup_dir.mkdir(parents=True, exist_ok=True)
@@ -451,7 +440,6 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
                         os.replace(str(old_f), str(bak_p))
                         moved_to_backup.append((old_f, bak_p))
                 except Exception as e:
-                    # Rollback moving to backup
                     for orig_p, bak_p in moved_to_backup:
                         if bak_p.exists():
                             try:
@@ -460,7 +448,6 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
                                 pass
                     return False, f"Failed to prepare destination page updates: {e}"
 
-                # Move new pages into place
                 moved_new = []
                 try:
                     for p in new_pages:
@@ -468,7 +455,7 @@ def convert_pdf_to_image(source, target_ext, dpi=300, output_dir=None):
                         os.replace(str(p), str(target_p))
                         moved_new.append(target_p)
                 except Exception as e:
-                    # Rollback: remove partially placed new pages and restore original old pages
+                    # Restore the previous pages if publishing fails partway through.
                     for np in moved_new:
                         if np.exists():
                             try:

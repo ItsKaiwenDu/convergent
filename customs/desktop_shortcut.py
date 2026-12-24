@@ -135,7 +135,7 @@ def add_shortcut_flow(
 ) -> Optional[Path]:
     home_dir = home or Path.home()
     default_dir = home_dir / "Desktop"
-    raw_dir = input_fn(f"\nPath (default: ~/Desktop): ").strip()
+    raw_dir = input_fn("\nPath (default: ~/Desktop): ").strip()
     dest_dir = Path(os.path.expanduser(raw_dir)) if raw_dir else default_dir
 
     raw_name = input_fn("Name (default: Convergent): ").strip()

@@ -18,10 +18,8 @@ from customs import desktop_shortcut, quick_action
 from customs.check_deps import (
     MissingDependencyError,
     check_dependencies,
+    dependency_available,
     ensure_dependencies,
-    get_imagemagick_version,
-    get_libreoffice_version,
-    get_whisper_version,
     install_command,
 )
 from customs.reset import reset_convergent
@@ -29,26 +27,24 @@ from customs.uninstall import uninstall_convergent
 
 
 class TestCheckDeps(unittest.TestCase):
-    def test_get_imagemagick_version_parsing(self):
-        sample_output = "Version: ImageMagick 7.1.1-29 Q16-HDRI x86_64 https://imagemagick.org"
-        with patch("customs.check_deps.get_command_output", return_value=sample_output):
-            self.assertEqual(get_imagemagick_version(), "7.1.1-29")
+    def test_imagemagick_accepts_convert_but_version_seven_requires_magick(self):
+        with patch("customs.check_deps.shutil.which", side_effect={"convert": "/bin/convert"}.get):
+            self.assertTrue(dependency_available("imagemagick"))
+            self.assertFalse(dependency_available("imagemagick7"))
 
-        with patch("customs.check_deps.get_command_output", return_value="ImageMagick installed"):
-            self.assertEqual(get_imagemagick_version(), "Found")
+    def test_libreoffice_detects_macos_app_outside_path(self):
+        with patch("customs.check_deps.sys.platform", "darwin"), \
+             patch("customs.check_deps.Path.is_file", return_value=True), \
+             patch("customs.check_deps.shutil.which", return_value=None):
+            self.assertTrue(dependency_available("libreoffice"))
 
-        with patch("customs.check_deps.get_command_output", return_value=None):
-            self.assertIsNone(get_imagemagick_version())
-
-    def test_get_libreoffice_version_parsing(self):
-        sample_output = "LibreOffice 24.2.0.3 420(Build:3)"
-        with patch("shutil.which", return_value="/usr/bin/soffice"), \
-             patch("customs.check_deps.get_command_output", return_value=sample_output):
-            self.assertEqual(get_libreoffice_version(), "24.2.0.3")
-
-    def test_get_whisper_version(self):
-        with patch("shutil.which", side_effect=lambda x: "/usr/local/bin/whisper-cli" if x == "whisper-cli" else None):
-            self.assertEqual(get_whisper_version(), "Found")
+    def test_whisper_detects_cpp_executables(self):
+        for command in ("whisper-cli", "whisper-cpp", "whisper.cpp"):
+            with self.subTest(command=command), \
+                 patch("customs.check_deps.shutil.which", side_effect={command: f"/bin/{command}"}.get):
+                self.assertTrue(dependency_available("whisper"))
+        with patch("customs.check_deps.shutil.which", return_value=None):
+            self.assertFalse(dependency_available("whisper"))
 
     def test_installed_tools_do_not_prompt_or_install(self):
         with patch("customs.check_deps.dependency_available", return_value=True), \

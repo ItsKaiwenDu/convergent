@@ -38,10 +38,8 @@ def required_dependencies(source_format, target_format, md_pdf_mode=None, **opti
 
 def convert_with_temp_files(source, output, run_conv_fn):
     """
-    Copies input files to a temp directory inside Convergent workspace
-    to bypass macOS TCC / sandbox restrictions on folders like Downloads.
-    Runs conversion function run_conv_fn(temp_source, temp_output),
-    and then copies output back to original destination.
+    Stage document conversions in a writable directory so external tools can
+    access files from restricted macOS folders such as Downloads.
     """
     from customs.file_process import get_convergent_tmp_dir
     tmp_dir = get_convergent_tmp_dir()
@@ -142,7 +140,7 @@ def convert_office(source, target_ext):
         has_libreoffice = bool(_get_soffice_path())
         
         def run_conv(temp_src, temp_out):
-            # Use LibreOffice whenever installed; never silently degrade to Pandoc+Typst
+            # Never silently degrade to Pandoc when LibreOffice is installed.
             if _get_soffice_path():
                 return _run_libreoffice(temp_src, temp_out, "pdf")
                 
@@ -161,12 +159,10 @@ def convert_office(source, target_ext):
                 except Exception:
                     pass
 
-            # Try converting using typst as PDF engine first, as typst is fast and clean
             res_path = str(source.parent.resolve())
             success, err = run_command(["pandoc", str(temp_src), "-o", str(temp_out), "--pdf-engine=typst", f"--resource-path={res_path}"], cwd=str(source.parent))
             if success:
                 return True, ""
-            # Fallback to default pandoc behavior (which usually uses LaTeX/pdflatex)
             success_fb, err_fb = run_command(["pandoc", str(temp_src), "-o", str(temp_out), f"--resource-path={res_path}"], cwd=str(source.parent))
             if success_fb:
                 return True, ""
@@ -198,7 +194,6 @@ def convert_office(source, target_ext):
             if success:
                 return True, ""
 
-            # Fallback to LibreOffice headless
             if _get_soffice_path():
                 success_lo, err_lo = _run_libreoffice(temp_src, temp_out, "html")
                 if success_lo:
@@ -353,7 +348,7 @@ def convert_html(source, target_ext, **kwargs):
                 "Failed to convert HTML to PDF.\n"
                 "Requires LibreOffice, Google Chrome, or Pandoc + Typst.\n"
                 "Install LibreOffice via: brew install --cask libreoffice\n"
-                f"Error details: {err_typst if 'err_typst' in locals() else ''}"
+                f"Error details: {err_typst}"
             )
 
         success, err = convert_with_temp_files(source, output, run_conv)
@@ -381,12 +376,10 @@ def convert_html(source, target_ext, **kwargs):
 
     elif target_ext in ("DOCX", "RTF"):
         def run_conv(temp_src, temp_out):
-            # Pandoc natively writes docx and rtf
             success, err = run_command(["pandoc", f"--resource-path={res_path}", str(temp_src), "-o", str(temp_out)], cwd=res_path)
             if success:
                 return True, ""
 
-            # Fallback to LibreOffice headless
             if _get_soffice_path():
                 success_lo, err_lo = _run_libreoffice(temp_src, temp_out, target_ext.lower())
                 if success_lo:
@@ -433,18 +426,15 @@ def convert_txt(source, target_ext, md_pdf_mode=None, **kwargs):
             return False, f"Raw PDF conversion failed: {err}"
         else:
             def run_conv(temp_src, temp_out):
-                # Try Pandoc with typst first
                 success, err = run_command(["pandoc", str(temp_src), "-o", str(temp_out), "--pdf-engine=typst", f"--resource-path={res_path}"], cwd=res_path)
                 if success and temp_out.exists() and temp_out.stat().st_size > 0:
                     return True, ""
 
-                # Try LibreOffice headless
                 if _get_soffice_path():
                     success_lo, _ = _run_libreoffice(temp_src, temp_out, "pdf", cwd=res_path)
                     if success_lo:
                         return True, ""
 
-                # Fallback to cupsfilter on macOS
                 if sys.platform == "darwin" and Path("/usr/sbin/cupsfilter").exists():
                     try:
                         with open(temp_out, "wb") as out_file:
@@ -468,12 +458,10 @@ def convert_txt(source, target_ext, md_pdf_mode=None, **kwargs):
 
     elif target_ext == "HTML":
         def run_conv(temp_src, temp_out):
-            # Try Pandoc first
             success, err = run_command(["pandoc", "-s", "--embed-resources", "--standalone", f"--resource-path={res_path}", str(temp_src), "-o", str(temp_out)], cwd=res_path)
             if success and temp_out.exists() and temp_out.stat().st_size > 0:
                 return True, ""
 
-            # Fallback to LibreOffice headless
             if _get_soffice_path():
                 success_lo, _ = _run_libreoffice(temp_src, temp_out, "html", cwd=res_path)
                 if success_lo:
@@ -488,11 +476,9 @@ def convert_txt(source, target_ext, md_pdf_mode=None, **kwargs):
 
     elif target_ext == "MD":
         def run_conv(temp_src, temp_out):
-            # Pandoc converts plain text to markdown cleanly
-            success, err = run_command(["pandoc", str(temp_src), "-t", "markdown", "-o", str(temp_out)])
+            success, _ = run_command(["pandoc", str(temp_src), "-t", "markdown", "-o", str(temp_out)])
             if success and temp_out.exists():
                 return True, ""
-            # Fallback: Plain text is valid markdown
             try:
                 shutil.copy2(temp_src, temp_out)
                 return True, ""
@@ -506,12 +492,10 @@ def convert_txt(source, target_ext, md_pdf_mode=None, **kwargs):
 
     elif target_ext in ("DOCX", "RTF"):
         def run_conv(temp_src, temp_out):
-            # Try Pandoc first
             success, err = run_command(["pandoc", str(temp_src), "-o", str(temp_out)], cwd=res_path)
             if success and temp_out.exists() and temp_out.stat().st_size > 0:
                 return True, ""
 
-            # Fallback to LibreOffice headless
             if _get_soffice_path():
                 success_lo, err_lo = _run_libreoffice(temp_src, temp_out, target_ext.lower(), cwd=res_path)
                 if success_lo:

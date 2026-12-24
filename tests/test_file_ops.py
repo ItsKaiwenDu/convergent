@@ -64,6 +64,7 @@ class TestCombine(unittest.TestCase):
             return True, ""
 
         with patch("modules.combine.run_command", side_effect=fake_run_cmd) as mock_cmd, \
+             patch("modules.combine.get_video_stream_info", return_value=None), \
              patch("modules.combine.has_audio_stream", side_effect=lambda p: str(p).endswith("v1.mp4")), \
              patch("modules.combine.get_media_duration", return_value=5.0):
             res = combine.combine_videos(
@@ -96,7 +97,7 @@ class TestCombine(unittest.TestCase):
 
         with patch("modules.combine.get_video_encoder", return_value=("h264_videotoolbox", ["-allow_sw", "0", "-q:v", "65", "-pix_fmt", "yuv420p"], "vt")), \
              patch("modules.combine.run_command", side_effect=fake_run_fallback), \
-             patch("modules.combine.has_audio_stream", return_value=False):
+             patch("modules.combine.get_video_stream_info", return_value={"has_audio": False, "duration": 5.0}):
             res = combine.combine_videos(
                 [str(vid1), str(vid2)],
                 output_path=str(self.dir_path / "out.mp4"),
@@ -126,7 +127,7 @@ class TestCombine(unittest.TestCase):
 
         with patch("modules.combine.get_video_encoder", return_value=("h264_nvenc", ["-pix_fmt", "yuv420p"], "nvenc")), \
              patch("modules.combine.run_command", side_effect=fake_run), \
-             patch("modules.combine.has_audio_stream", return_value=False):
+             patch("modules.combine.get_video_stream_info", return_value={"has_audio": False, "duration": 5.0}):
             res = combine.combine_videos(
                 [str(vid1), str(vid2)],
                 output_path=str(self.dir_path / "out_nvenc.mp4"),
@@ -156,6 +157,16 @@ class TestCombine(unittest.TestCase):
 
         with patch("modules.combine.get_video_stream_info", side_effect=[info1, info1]):
             self.assertTrue(combine.are_videos_stream_compatible([v1, v2]))
+
+    def test_video_compatibility_reuses_preview_metadata(self):
+        first = self.dir_path / "first.mp4"
+        second = self.dir_path / "second.mp4"
+        info = {"codec": "h264", "width": 1280, "height": 720, "pix_fmt": "yuv420p", "has_audio": True}
+        cache = {first: info}
+        with patch("modules.combine.get_video_stream_info", return_value=info) as probe:
+            self.assertTrue(combine.are_videos_stream_compatible([first, second], cache))
+            self.assertTrue(combine.are_videos_stream_compatible([second, first], cache))
+        probe.assert_called_once_with(second)
 
     def test_combine_gifs_uses_convergent_tmp_dir(self):
         g1 = self.dir_path / "a.gif"
@@ -202,7 +213,7 @@ class TestCombine(unittest.TestCase):
         test_console = Console(file=output_io, force_terminal=False)
 
         with patch("modules.combine.console", test_console), \
-             patch("modules.combine.get_media_duration", return_value=12.5), \
+             patch("modules.combine.get_video_stream_info", return_value={"duration": 12.5}), \
              patch("modules.combine.get_input", return_value="q"):
             combine.combine_videos([str(v)], interactive=True)
 
@@ -226,7 +237,7 @@ class TestCombine(unittest.TestCase):
         input_iter = iter(["a", "q"])
 
         with patch("modules.combine.console", test_console), \
-             patch("modules.combine.get_media_duration", return_value=10.0), \
+             patch("modules.combine.get_video_stream_info", return_value={"duration": 10.0}), \
              patch("modules.combine.get_input", side_effect=lambda p="": next(input_iter)), \
              patch("modules.combine.prompt_paths", return_value=[str(folder)]):
             combine.combine_videos([str(init_v)], interactive=True)
@@ -526,12 +537,20 @@ class TestSplit(unittest.TestCase):
         canary = custom_dir / "canary.txt"
         canary.write_text("preserve me")
 
-        with patch("modules.split.send_to_trash") as mock_trash, \
-             patch("modules.split.get_pdf_page_count", return_value=0):
-            split.split_pdf("dummy.pdf", output_dir=str(custom_dir), interactive=False)
-            for call_args in mock_trash.call_args_list:
-                self.assertNotEqual(Path(call_args[0][0]).resolve(), custom_dir.resolve())
-        self.assertTrue(canary.exists())
+        source = self.dir_path / "source.pdf"
+        source.write_bytes(b"%PDF-1.4")
+
+        def split_page(_, staging_dir):
+            page = staging_dir / "page_001.pdf"
+            page.write_bytes(b"page contents")
+            return True, [page], ""
+
+        with patch("modules.split.get_pdf_page_count", return_value=1), \
+             patch("modules.split.split_pdf_pages_fast", side_effect=split_page):
+            result = split.split_pdf(source, output_dir=custom_dir, interactive=False)
+        self.assertEqual(result, custom_dir)
+        self.assertEqual((custom_dir / "page_001.pdf").read_bytes(), b"page contents")
+        self.assertEqual(canary.read_text(), "preserve me")
 
     @unittest.skipUnless(bool(shutil.which("gs")), "Ghostscript required")
     def test_split_to_custom_destination_real_pdf(self):
@@ -666,7 +685,6 @@ class TestCompressAndDecompress(unittest.TestCase):
             self.assertTrue(success5)
             self.assertIn("-p-", mock_cmd.call_args[0][0])
 
-        # Unsupported archive must not delete an existing default <stem>/ directory
         unsupported = self.dir_path / "keepme.bin"
         unsupported.write_bytes(b"data")
         existing_dir = self.dir_path / "keepme"
@@ -740,17 +758,14 @@ class TestCompressAndDecompress(unittest.TestCase):
         (tree / "nested" / "deep" / "bin.dat").write_bytes(b"\x00\xff\x10\x20" * 512)
         (tree / "-leading_dash.txt").write_text("dash", encoding="utf-8")
 
-        # Encrypted ZIP with leading-dash password
         ok, err, arch = compress.compress(
             [str(tree)], "secure_dash.zip", "ZIP", password="-leading_pw!", output_dir=str(self.dir_path)
         )
         self.assertTrue(ok, err)
 
-        # Wrong password fails
         ok_wrong, _, _ = decompress.decompress(str(arch), output_dir=str(self.dir_path / "wrong"), password="nope")
         self.assertFalse(ok_wrong)
 
-        # Correct leading-dash password succeeds
         out_ok = self.dir_path / "ok_out"
         ok_dec, err_dec, _ = decompress.decompress(str(arch), output_dir=str(out_ok), password="-leading_pw!")
         self.assertTrue(ok_dec, err_dec)
@@ -758,7 +773,6 @@ class TestCompressAndDecompress(unittest.TestCase):
         self.assertEqual((out_ok / "proj" / "-leading_dash.txt").read_text(encoding="utf-8"), "dash")
         self.assertTrue((out_ok / "proj" / "empty_dir").is_dir())
 
-        # Default output_dir=None cleans stale files even when send_to_trash returns False
         stem_dir = self.dir_path / "secure_dash"
         stem_dir.mkdir(exist_ok=True)
         stale = stem_dir / "stale.txt"

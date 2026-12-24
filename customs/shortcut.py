@@ -175,10 +175,10 @@ def get_applicable_menu_entries(conv, paths):
     ocr_exts = {"jpg", "png", "heic", "webp", "pdf"}
     stt_exts = {"mp3", "wav", "m4a", "flac", "aac", "ogg", "mp4", "mov", "mkv", "webm", "avi"}
 
-    image_exts = {ext.lower() for ext in conv.categories["2"]["extensions"]}
-    video_exts = {ext.lower() for ext in conv.categories["3"]["extensions"]}
-    audio_exts = {ext.lower() for ext in conv.categories["4"]["extensions"]}
-    doc_exts = {ext.lower() for ext in conv.categories["5"]["extensions"]}
+    category_exts = {
+        cat_id: {ext.lower() for ext in cat["extensions"]}
+        for cat_id, cat in conv.categories.items()
+    }
 
     matched = []
     for entry in all_entries:
@@ -195,15 +195,7 @@ def get_applicable_menu_entries(conv, paths):
             if extensions & resize_exts:
                 is_applicable = True
         elif op == "convert":
-            cat_id = entry.get("category_id")
-            if cat_id == "2" and (extensions & image_exts):
-                is_applicable = True
-            elif cat_id == "3" and (extensions & video_exts):
-                is_applicable = True
-            elif cat_id == "4" and (extensions & audio_exts):
-                is_applicable = True
-            elif cat_id == "5" and (extensions & doc_exts):
-                is_applicable = True
+            is_applicable = bool(extensions & category_exts.get(entry.get("category_id"), ()))
         elif op == "compress":
             is_applicable = True
         elif op == "decompress":
@@ -256,7 +248,7 @@ def _prompt_shortcut_identity(console, get_input, get_char):
     return sym, title
 
 def _prompt_fixed_path(console, get_char, get_input, flush_stdin, clean_paths):
-    console.print(f"\n[bold yellow]Do you want to fix a file/folder path for this shortcut? (y/n)[/bold yellow]")
+    console.print("\n[bold yellow]Do you want to fix a file/folder path for this shortcut? (y/n)[/bold yellow]")
     fix_path = get_char("Choice: ")
     fixed_path = ""
     if fix_path.lower() == 'y':
@@ -376,7 +368,7 @@ def add_shortcut(shortcuts, conv, console, get_char, get_input, flush_stdin, cle
                 available_targets.update(conv.formats.get(fmt, []))
             sorted_targets = sorted(list(available_targets))
 
-            console.print(f"\n[bold yellow]Convert to:[/bold yellow]")
+            console.print("\n[bold yellow]Convert to:[/bold yellow]")
             key_to_fmt = {}
             for i, fmt in enumerate(sorted_targets):
                 key = TARGET_KEYS[i] if i < len(TARGET_KEYS) else str(i)
@@ -443,7 +435,7 @@ def add_shortcut(shortcuts, conv, console, get_char, get_input, flush_stdin, cle
 
             console.print()
             if target_fmt in ["ZIP", "7Z", "RAR"]:
-                console.print(f"\n[bold yellow]Add password protection? (y/n):[/bold yellow]", end=" ")
+                console.print("\n[bold yellow]Add password protection? (y/n):[/bold yellow]", end=" ")
                 pwd_yn = get_char("")
                 if pwd_yn.lower() == 'y':
                     password = prompt_new_password(console, get_password_func)
@@ -451,7 +443,7 @@ def add_shortcut(shortcuts, conv, console, get_char, get_input, flush_stdin, cle
             output_name = get_input(f"\nEnter default archive name (blank for compressed.{target_fmt.lower()}): ").strip()
 
         elif entry["operation"] == "decompress":
-            console.print(f"\n[bold yellow]Fix an output directory for this shortcut? (y/n)[/bold yellow]")
+            console.print("\n[bold yellow]Fix an output directory for this shortcut? (y/n)[/bold yellow]")
             fix_out = get_char("Choice: ")
             if fix_out.lower() == 'y':
                 flush_stdin()
@@ -616,7 +608,7 @@ def edit_shortcut(shortcuts, conv, console, get_char, get_input, clean_paths):
                 available_targets.update(conv.formats.get(fmt, []))
             sorted_targets = sorted(list(available_targets))
 
-            console.print(f"\n[bold yellow]Convert to:[/bold yellow]")
+            console.print("\n[bold yellow]Convert to:[/bold yellow]")
             key_to_fmt = {}
             for i, fmt in enumerate(sorted_targets):
                 key = TARGET_KEYS[i] if i < len(TARGET_KEYS) else str(i)
@@ -993,7 +985,7 @@ def _resolve_shortcut_paths(sc, paths, interactive, console, get_input, flush_st
         return None
     return paths
 
-def _run_combine_shortcut(conv, sc, paths, console, get_char, get_input, prompt_move_files, interactive=True):
+def _run_combine_shortcut(conv, sc, paths, console, get_char, prompt_move_files, interactive=True):
     from modules.combine import COMBINE_TYPE_DEFS, categorize_combine_paths
 
     buckets = categorize_combine_paths(paths)
@@ -1011,7 +1003,7 @@ def _run_combine_shortcut(conv, sc, paths, console, get_char, get_input, prompt_
                 console.print("[bold red]Error: Mixed file types found in non-interactive mode. Cannot determine combination type.[/bold red]")
                 return False
             console.print("\n[bold yellow]Found multiple file types. What do you want to combine?[/bold yellow]")
-            for i, (t_code, t_name) in enumerate(available_types, 1):
+            for i, (_, t_name) in enumerate(available_types, 1):
                 console.print(f" {i}. {t_name}")
             c_choice = get_choice("\nSelect Option: ", choices=available_types)
             try:
@@ -1050,7 +1042,7 @@ def _run_combine_shortcut(conv, sc, paths, console, get_char, get_input, prompt_
 
     if out_path:
         if interactive and prompt_move_files:
-            prompt_move_files(console, get_char, get_input, [out_path], original_files=selected_paths)
+            prompt_move_files(console, get_char, [out_path], original_files=selected_paths)
     else:
         if interactive:
             get_char("\nPress any key to continue...")
@@ -1104,7 +1096,7 @@ def _run_split_shortcut(conv, paths, console, get_char, get_input, prompt_move_f
 
     if split_dirs:
         if interactive and prompt_move_files:
-            prompt_move_files(console, get_char, get_input, split_dirs, original_files=paths)
+            prompt_move_files(console, get_char, split_dirs, original_files=paths)
     else:
         if interactive:
             get_char("\nPress any key to continue...")
@@ -1131,9 +1123,9 @@ def _run_compress_shortcut(conv, sc, paths, console, get_char, get_input, prompt
     if success:
         console.print(f"\n[bold green]Successfully compressed into {output_name}[/bold green]")
         if interactive and prompt_move_files:
-            prompt_move_files(console, get_char, get_input, [out_path], original_files=paths)
+            prompt_move_files(console, get_char, [out_path], original_files=paths)
     else:
-        console.print(f"\n[bold red]FAILED to compress:[/bold red]")
+        console.print("\n[bold red]FAILED to compress:[/bold red]")
         console.print(f"   [dim]{error.strip()}[/dim]")
         if interactive:
             get_char("\nPress any key to continue...")
@@ -1169,7 +1161,7 @@ def _run_decompress_shortcut(conv, sc, paths, console, get_char, get_input, prom
 
     if decompressed_dirs:
         if interactive and prompt_move_files:
-            prompt_move_files(console, get_char, get_input, decompressed_dirs, original_files=paths)
+            prompt_move_files(console, get_char, decompressed_dirs, original_files=paths)
     else:
         if interactive:
             get_char("\nPress any key to continue...")
@@ -1213,7 +1205,7 @@ def run_shortcut(
         return False
 
     if operation == "combine":
-        return _run_combine_shortcut(conv, sc, paths, console, get_char, get_input, prompt_move_files, interactive)
+        return _run_combine_shortcut(conv, sc, paths, console, get_char, prompt_move_files, interactive)
     if operation == "split":
         return _run_split_shortcut(conv, paths, console, get_char, get_input, prompt_move_files, flush_stdin, clean_paths, interactive)
     if operation == "resize":
@@ -1230,7 +1222,7 @@ def run_shortcut(
         success_map = {}
         converted = conv.process(["JPG", "PNG", "HEIC", "WEBP", "PDF"], target_fmt, paths, ocr=True, interactive=interactive, success_map=success_map, use_cache=use_cache, output_dir=dest_dir)
         if interactive and prompt_move_files:
-            prompt_move_files(console, get_char, get_input, converted, original_files=list(success_map.values()))
+            prompt_move_files(console, get_char, converted, original_files=list(success_map.values()))
         return True
     if operation == "stt":
         target_fmt = sc.get("target_fmt", "TXT")
@@ -1239,7 +1231,7 @@ def run_shortcut(
         success_map = {}
         converted = conv.process(["MP3", "WAV", "M4A", "FLAC", "AAC", "OGG", "MP4", "MOV", "MKV", "WEBM", "AVI"], target_fmt, paths, stt=True, model=model, interactive=interactive, success_map=success_map, use_cache=use_cache, output_dir=dest_dir)
         if interactive and prompt_move_files:
-            prompt_move_files(console, get_char, get_input, converted, original_files=list(success_map.values()))
+            prompt_move_files(console, get_char, converted, original_files=list(success_map.values()))
         return True
 
     category = conv.categories[sc["category"]]
@@ -1283,5 +1275,5 @@ def run_shortcut(
         output_dir=dest_dir,
     )
     if interactive and prompt_move_files:
-        prompt_move_files(console, get_char, get_input, converted, original_files=list(success_map.values()))
+        prompt_move_files(console, get_char, converted, original_files=list(success_map.values()))
     return True

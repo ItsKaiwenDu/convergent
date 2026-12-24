@@ -16,7 +16,6 @@ from customs.run_command import (
     apply_ffmpeg_thread_limit,
     compute_child_thread_limit,
     run_command,
-    send_to_trash,
     which_cached,
 )
 from customs.file_process import prompt_move_files, is_ignored_system_file
@@ -72,7 +71,6 @@ def get_image_dimensions(path):
     if p.suffix.lower() == ".pdf":
         return get_pdf_dimensions(path)
 
-    # 1. macOS ImageIO header read (microseconds, zero subprocesses, EXIF-aware)
     if sys.platform == "darwin" and macos_image.is_available():
         try:
             w, h = macos_image.get_image_dimensions(p)
@@ -81,7 +79,6 @@ def get_image_dimensions(path):
         except Exception:
             pass
 
-    # 2. pyvips header read (if installed)
     pyvips = _get_pyvips()
     if pyvips is not None:
         try:
@@ -100,7 +97,6 @@ def get_image_dimensions(path):
         except Exception:
             pass
 
-    # 3. Pillow header read (reads header only without decoding pixels)
     pil = _get_pil()
     if pil is not None:
         Image, _ = pil
@@ -119,7 +115,6 @@ def get_image_dimensions(path):
         except Exception:
             pass
 
-    # 4. Fallback: ImageMagick identify
     if not which_cached("magick", shutil.which):
         raise RuntimeError("ImageMagick ('magick') is not installed or not in PATH. Please install it with 'brew install imagemagick'.")
     try:
@@ -169,7 +164,6 @@ def _resize_image_in_process(
     if not target_upper:
         return False, ""
 
-    # 1. macOS CoreImage (GPU/Metal accelerated, preserves ICC profiles & HDR gain maps)
     if (
         sys.platform == "darwin"
         and target_upper in macos_image.SUPPORTED_TARGETS
@@ -193,7 +187,6 @@ def _resize_image_in_process(
             except Exception:
                 pass
 
-    # 2. pyvips (if installed)
     pyvips = _get_pyvips()
     if pyvips is not None and target_upper in ("JPG", "PNG", "WEBP", "TIF", "BMP"):
         try:
@@ -230,7 +223,6 @@ def _resize_image_in_process(
                 except Exception:
                     pass
 
-    # 3. Pillow (non-animated images, LANCZOS resampling, ICC/EXIF preservation)
     pil = _get_pil()
     pil_fmt_map = {"JPG": "JPEG", "PNG": "PNG", "WEBP": "WEBP", "TIF": "TIFF", "BMP": "BMP"}
     if pil is not None and target_upper in pil_fmt_map and source.suffix.lower() not in (".heic", ".heif", ".gif"):
@@ -239,7 +231,7 @@ def _resize_image_in_process(
             with Image.open(source) as im:
                 if getattr(im, "is_animated", False):
                     return False, "Animated image skipped"
-                # Force pixel decode so empty/dummy test files fail cleanly and fall back to magick
+                # Decode eagerly so corrupt or truncated inputs fall back cleanly.
                 im.load()
                 icc_profile = im.info.get("icc_profile")
                 im = ImageOps.exif_transpose(im)
@@ -306,7 +298,6 @@ def get_pdf_dimensions(path):
     """
     path = Path(path)
 
-    # Fast in-process MediaBox lookup (zero subprocesses)
     fitz = pdf_engine._get_fitz()
     if fitz is not None:
         try:
@@ -478,10 +469,6 @@ def get_video_fps(path):
         return fps
     except RuntimeError:
         return None
-
-
-_ORIGINAL_GET_VIDEO_DIMENSIONS = get_video_dimensions
-_ORIGINAL_GET_VIDEO_FPS = get_video_fps
 
 
 def should_convert_fps(source_fps, target_fps, keep_lower_fps=True):
@@ -663,12 +650,10 @@ def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="a
     try:
         if cached_dims and len(cached_dims) == 2 and cached_dims[0] and cached_dims[1]:
             w, h = cached_dims
+            if is_video and fps is not None and cached_fps is _UNSET:
+                source_fps = get_video_fps(f)
         elif is_video:
-            if (
-                cached_fps is _UNSET
-                and get_video_dimensions is _ORIGINAL_GET_VIDEO_DIMENSIONS
-                and get_video_fps is _ORIGINAL_GET_VIDEO_FPS
-            ):
+            if cached_fps is _UNSET:
                 w, h, source_fps = _probe_video_stream(f)
             else:
                 w, h = get_video_dimensions(f)
@@ -683,14 +668,6 @@ def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="a
     if not w or not h:
         duration = time.perf_counter() - start_time
         return f.name, False, "Could not determine original dimensions", duration
-
-    if is_video and fps is not None and source_fps is None and cached_fps is _UNSET:
-        if not (
-            cached_dims is None
-            and get_video_dimensions is _ORIGINAL_GET_VIDEO_DIMENSIONS
-            and get_video_fps is _ORIGINAL_GET_VIDEO_FPS
-        ):
-            source_fps = get_video_fps(f)
 
     try:
         w_crop, h_crop, w_final, h_final = calculate_crop_and_scale(
@@ -767,7 +744,7 @@ def resize_single_file(f, method, scale_val, target_aspect, fps=None, hwaccel="a
             filters.append(f"scale={w_final}:{h_final}")
             
         video_ext = f.suffix.lstrip(".").upper()
-        encoder, extra_flags, mode_tag = get_video_encoder(video_ext, hwaccel)
+        encoder, extra_flags, _ = get_video_encoder(video_ext, hwaccel)
         if not encoder:
             encoder = "libx264"
             extra_flags = ["-pix_fmt", "yuv420p"]
@@ -934,22 +911,13 @@ def resize_media(paths, conv, console, get_char, get_input):
     console.print("\n[bold yellow]Files to Resize:[/bold yellow]")
     dim_cache = {}
     fps_cache = {}
-    fps_probed = set()
-    use_combined_video_probe = (
-        get_video_dimensions is _ORIGINAL_GET_VIDEO_DIMENSIONS
-        and get_video_fps is _ORIGINAL_GET_VIDEO_FPS
-    )
 
     def _inspect_file(f):
         suf = f.suffix.lower()
         try:
             if suf in VIDEO_EXTS:
-                if use_combined_video_probe:
-                    w, h, v_fps = _probe_video_stream(f)
-                    return w, h, v_fps, True
-                w, h = get_video_dimensions(f)
-                v_fps = get_video_fps(f) if get_video_fps is not _ORIGINAL_GET_VIDEO_FPS else None
-                return w, h, v_fps, (get_video_fps is not _ORIGINAL_GET_VIDEO_FPS)
+                w, h, v_fps = _probe_video_stream(f)
+                return w, h, v_fps, True
             elif suf == ".pdf":
                 w, h = get_pdf_dimensions(f)
                 return w, h, None, False
@@ -970,9 +938,7 @@ def resize_media(paths, conv, console, get_char, get_input):
         if w and h:
             dim_cache[f] = (w, h)
         if probed_fps:
-            fps_probed.add(f)
-            if v_fps is not None:
-                fps_cache[f] = v_fps
+            fps_cache[f] = v_fps
         if w and h:
             dim_str = f"({w}x{h}, {_format_fps(v_fps)} fps)" if v_fps is not None else f"({w}x{h})"
         else:
@@ -1148,8 +1114,8 @@ def resize_media(paths, conv, console, get_char, get_input):
             "keep_lower_fps": keep_lower_fps,
             "keep_lower_resolution": keep_lower_resolution,
         }
-        if f in fps_probed:
-            kwargs["cached_fps"] = fps_cache.get(f)
+        if f in fps_cache:
+            kwargs["cached_fps"] = fps_cache[f]
         return kwargs
 
     def _status_note(status_msg):
@@ -1246,7 +1212,7 @@ def resize_media(paths, conv, console, get_char, get_input):
     console.print(f"\n{', '.join(summary_parts)}")
 
     if converted_files:
-        prompt_move_files(console, get_char, get_input, converted_files, original_files=original_resized_files)
+        prompt_move_files(console, get_char, converted_files, original_files=original_resized_files)
         return True
     elif success_count > 0:
         get_char("\nPress any key to continue...")

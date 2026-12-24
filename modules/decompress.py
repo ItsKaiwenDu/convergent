@@ -1,5 +1,4 @@
 import os
-import subprocess
 import shutil
 import tarfile
 import zipfile
@@ -162,9 +161,7 @@ def _parse_7z_slt_members(stdout: str) -> List[Tuple[str, bool]]:
             continue
         if line.startswith("Path = "):
             cur_path = line[len("Path = "):]
-        elif line == "Folder = +":
-            cur_is_dir = True
-        elif line.startswith("Attributes = ") and line[len("Attributes = "):].startswith("D"):
+        elif line == "Folder = +" or line.startswith("Attributes = D"):
             cur_is_dir = True
     _flush()
     return members

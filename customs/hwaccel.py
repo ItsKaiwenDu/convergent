@@ -5,7 +5,6 @@ import threading
 import time
 import subprocess
 from pathlib import Path
-from customs.run_command import run_command
 
 CACHE_FILE = Path.home() / ".convergent_hwcache.json"
 CACHE_TTL = 7 * 86400  # 7 days in seconds

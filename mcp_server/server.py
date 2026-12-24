@@ -11,7 +11,6 @@ import os
 import re
 import sys
 import math
-import time
 import json
 import shutil
 import tempfile
@@ -79,7 +78,7 @@ except ModuleNotFoundError as exc:
     if exc.name == "mcp":
         raise SystemExit("MCP support is optional. Install it with: make mcp-setup") from exc
     raise
-from convergent import Converter, clean_paths
+from convergent import Converter
 from customs.file_process import FORMAT_REGISTRY
 from customs.cache import CacheManager
 from modules.combine import natural_sort_key
@@ -384,7 +383,6 @@ def convert(
             }
         bitrate_val = b_norm
 
-    # Determine source format and gather original input set for safety
     raw_input_path = Path(cleaned_input)
     is_input_symlink = raw_input_path.is_symlink()
     path_obj = raw_input_path.resolve()
@@ -426,7 +424,6 @@ def convert(
                 f"PDF-to-{target_fmt} extraction requires OCR; explicit ocr=False was overridden for PDF file(s)."
             )
 
-    # Pre-resolve output destination directory for direct generation & caching
     conv_output_dir = None
     dest_target = None
     is_dest_dir = False
@@ -461,8 +458,6 @@ def convert(
             return path_obj.parent
         return Path(tempfile.gettempdir())
 
-    manifest_dest_dir = _resolve_manifest_dest_dir()
-
     params_for_cache = {
         "target": target_fmt,
         "fps": fps_val,
@@ -494,7 +489,6 @@ def convert(
                 "target_format": target_fmt,
             }
 
-    # If single file conversion targets a custom file path, check if already validly cached
     if use_cache and not is_dest_dir and path_obj.is_file() and dest_target and dest_target.exists():
         try:
             cache_mgr = CacheManager()
@@ -950,14 +944,13 @@ def extract_audio(
             "error": f"Invalid audio target format '{target_format}'. Supported audio formats are: {', '.join(sorted(valid_audio_formats))}",
         }
 
-    res = convert(
+    return convert(
         input_path=full_path,
         target_format=target_upper,
         output_path=output_path,
         bitrate=bitrate,
         overwrite=overwrite,
     )
-    return res
 
 
 @mcp.tool(structured_output=False)
@@ -1490,7 +1483,6 @@ def split(
                 effective_mode = "pages"
 
     try:
-        split_start = time.time()
         target_dir = Path(os.path.expanduser(output_dir)).resolve() if output_dir else None
         pre_existing = {}
         if target_dir and target_dir.exists():
@@ -1500,7 +1492,6 @@ def split(
             if default_dir.exists():
                 pre_existing = {f.resolve(): f.stat().st_mtime_ns for f in default_dir.iterdir() if f.is_file()}
 
-        out_dir = None
         if ext == ".pdf":
             out_dir = conv.split_pdf(full_path, mode=effective_mode, ranges=ranges, num_parts=num_parts, output_dir=output_dir, interactive=False)
         elif ext in (".mp4", ".mov", ".mkv", ".avi", ".webm"):
@@ -1899,7 +1890,7 @@ def resize(
     target_aspect = aspect_ratio if aspect_ratio else '5'
 
     try:
-        name, success, error, duration = resize_single_file(
+        _, success, error, duration = resize_single_file(
             full_path,
             method=method,
             scale_val=scale_val,

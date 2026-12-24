@@ -1,7 +1,6 @@
 """Uninstall helper for Convergent local data and removal instructions."""
 
 import argparse
-import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 

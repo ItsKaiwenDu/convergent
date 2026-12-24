@@ -1,4 +1,3 @@
-import os
 import shutil
 import struct
 import subprocess
@@ -196,7 +195,7 @@ class TestFileProcess(unittest.TestCase):
         src_file = self.dir_path / "test.docx"
         src_file.touch()
 
-        fname, success, err, dur = process_single_file(conv, src_file, "MP4")
+        _, success, err, dur = process_single_file(conv, src_file, "MP4")
         self.assertFalse(success)
         self.assertIn("Target MP4 not supported for DOCX", err)
         self.assertGreaterEqual(dur, 0.0)
@@ -206,7 +205,7 @@ class TestFileProcess(unittest.TestCase):
         src_file = self.dir_path / "test.png"
         src_file.touch()
 
-        fname, success, msg, dur = process_single_file(conv, src_file, "PNG")
+        _, success, msg, _ = process_single_file(conv, src_file, "PNG")
         self.assertTrue(success)
         self.assertIn("Skipped (Same format)", msg)
 
@@ -216,7 +215,7 @@ class TestFileProcess(unittest.TestCase):
         src_png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
         dest_dir = self.dir_path / "copied_dir"
 
-        name, success, err, _ = process_single_file(conv, src_png, "PNG", output_dir=dest_dir)
+        _, success, err, _ = process_single_file(conv, src_png, "PNG", output_dir=dest_dir)
         self.assertTrue(success)
         self.assertEqual(err, "")
         self.assertTrue((dest_dir / "icon.png").exists())
@@ -230,7 +229,7 @@ class TestFileProcess(unittest.TestCase):
         src_file = self.dir_path / "test.jpg"
         src_file.touch()
 
-        fname, success, err, dur = process_single_file(conv, src_file, "PNG", strip_metadata=True)
+        _, success, err, _ = process_single_file(conv, src_file, "PNG", strip_metadata=True)
         self.assertTrue(success)
         self.assertEqual(err, "")
         conv.convert_image.assert_called_once()
@@ -268,7 +267,7 @@ class TestFileProcess(unittest.TestCase):
             return True, ""
 
         with patch.object(conv, "convert_image", side_effect=mock_convert_image):
-            name, success, err, dur = process_single_file(
+            _, success, _, _ = process_single_file(
                 conv, src_file, "PNG", output_dir=out_dir
             )
             self.assertTrue(success)
@@ -310,6 +309,17 @@ class TestFileProcess(unittest.TestCase):
         out_names = [p.name for p in res]
         self.assertIn("1.png", out_names)
         self.assertIn("2.png", out_names)
+
+    def test_batch_converts_when_cache_cannot_open(self):
+        src = self.dir_path / "photo.jpg"
+        src.touch()
+        conv = Converter()
+        with patch("customs.cache.CacheManager", side_effect=OSError("cache unavailable")), \
+             patch.object(conv, "prepare_conversion", return_value=True), \
+             patch.object(conv, "convert_image", return_value=(True, "")) as convert:
+            result = process(conv, self.console, None, ["JPG"], "PNG", [src], interactive=False)
+        convert.assert_called_once()
+        self.assertEqual(result, [src.with_suffix(".png")])
 
     def test_batch_stem_collision_disambiguation(self):
         conv = Converter()
@@ -576,7 +586,7 @@ class TestFileProcess(unittest.TestCase):
         (src_dir / "._real.png").write_bytes(b"\x00\x05\x16\x07" + b"\x00" * 32)
         (src_dir / ".DS_Store").write_bytes(b"ds")
 
-        has_file, has_dir, exts = shortcut.inspect_paths([str(src_dir)])
+        _, has_dir, exts = shortcut.inspect_paths([str(src_dir)])
         self.assertTrue(has_dir)
         self.assertEqual(exts, {"png"})
 
@@ -763,10 +773,10 @@ class TestRunCommand(unittest.TestCase):
 
     def test_run_command_tolerates_non_utf8_output(self):
         cmd = [sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'\\xfe\\xff\\x00H\\x00i'); sys.exit(0)"]
-        ok, err = run_command(cmd)
+        ok, _ = run_command(cmd)
         self.assertTrue(ok)
 
-        code, out, stderr = run_command_output(cmd)
+        code, _, stderr = run_command_output(cmd)
         self.assertEqual(code, 0)
         self.assertIn("\ufffd", stderr)
 

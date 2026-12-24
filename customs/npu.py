@@ -126,7 +126,6 @@ def binary_supports_coreml(binary_path: Path) -> bool:
     if not candidate.is_file() or not os.access(candidate, os.X_OK):
         return False
 
-    # Fast path for Convergent's managed CoreML build marker.
     try:
         if candidate.resolve() == COREML_WHISPER_BIN.resolve() and COREML_MARKER_FILE.is_file():
             return True
@@ -342,7 +341,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("Note: any cached CoreML encoders or binaries are kept (run 'make reset' to remove them).")
         return 0
 
-    # action == "on"
     try:
         set_npu_enabled(True)
     except RuntimeError as exc:

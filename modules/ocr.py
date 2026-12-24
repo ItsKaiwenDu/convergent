@@ -23,9 +23,6 @@ from customs.run_command import (
 )
 from modules import macos_vision, pdf_engine
 
-# Prefer zero-dependency ctypes Vision bridge on macOS, falling back to PyObjC
-# if installed. Keep HAS_MACOS_VISION as a plain bool compatible with
-# unittest.mock.patch("modules.ocr.HAS_MACOS_VISION", ...).
 HAS_MACOS_VISION = (
     sys.platform == "darwin"
     and (
@@ -79,7 +76,6 @@ def _convert_image_to_temp_png(source: Path) -> Path:
     os.close(fd)
     tmp_png = Path(tmp_png_path)
     
-    # Try sips first (macOS native, zero dependencies)
     if which_cached("sips", shutil.which):
         result = subprocess.run(
             ["sips", "-s", "format", "png", str(source), "--out", str(tmp_png)],
@@ -88,7 +84,6 @@ def _convert_image_to_temp_png(source: Path) -> Path:
         if result.returncode == 0 and tmp_png.exists():
             return tmp_png
     
-    # Fallback: ImageMagick
     if which_cached("magick", shutil.which):
         result = subprocess.run(
             ["magick", str(source), str(tmp_png)],
@@ -104,7 +99,6 @@ def _convert_image_to_temp_png(source: Path) -> Path:
         if result.returncode == 0 and tmp_png.exists():
             return tmp_png
 
-    # Fallback: FFmpeg
     if which_cached("ffmpeg", shutil.which):
         result = subprocess.run(
             ["ffmpeg", "-y", "-i", str(source), str(tmp_png)],
@@ -118,8 +112,6 @@ def _convert_image_to_temp_png(source: Path) -> Path:
         f"Could not convert {source.suffix.upper()} to PNG for OCR. "
         "Ensure 'sips' (macOS), ImageMagick, or FFmpeg is installed."
     )
-
-_convert_heic_to_temp_png = _convert_image_to_temp_png
 
 
 _ENCRYPTED_PDF_MARKERS = (
@@ -206,7 +198,6 @@ def _convert_pdf_to_temp_images(source: Path):
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise RuntimeError(message)
 
-    # 1. pdftoppm (poppler) - fast & native rendering
     if which_cached("pdftoppm", shutil.which):
         out_prefix = temp_dir / "page"
         success, diag = _run_pdf_render_command(
@@ -222,7 +213,6 @@ def _convert_pdf_to_temp_images(source: Path):
         if diag:
             last_diag = diag
 
-    # 2. Ghostscript (gs)
     if which_cached("gs", shutil.which):
         resolved_source = Path(source).resolve()
         resolved_temp = Path(temp_dir).resolve()
@@ -244,7 +234,6 @@ def _convert_pdf_to_temp_images(source: Path):
         if diag:
             last_diag = diag
 
-    # 3. ImageMagick (magick / convert)
     im_cmd = "magick" if which_cached("magick", shutil.which) else ("convert" if which_cached("convert", shutil.which) else None)
     if im_cmd:
         out_pattern = temp_dir / "page_%04d.png"
@@ -259,7 +248,6 @@ def _convert_pdf_to_temp_images(source: Path):
         if diag:
             last_diag = diag
 
-    # 4. sips (macOS fallback only when no dedicated PDF renderer is available)
     if not attempted_renderers and which_cached("sips", shutil.which):
         if _is_pdf_encrypted_hint(source):
             _abort(f"Cannot OCR encrypted or password-protected PDF: {source.name}")
@@ -313,7 +301,6 @@ def _extract_pdf_text_per_page(source: Path):
     """
     src_str = str(source)
 
-    # 1. PyMuPDF (fitz)
     fitz = pdf_engine._get_fitz()
     if fitz is not None:
         try:
@@ -327,13 +314,11 @@ def _extract_pdf_text_per_page(source: Path):
         except Exception:
             pass
 
-    # 2. pypdf (already installed, pure Python)
     pypdf = pdf_engine._get_pypdf()
     if pypdf is not None:
         try:
             reader = pypdf.PdfReader(src_str)
             if reader.is_encrypted:
-                decrypted = 0
                 try:
                     decrypted = reader.decrypt("")
                 except Exception:
@@ -347,7 +332,6 @@ def _extract_pdf_text_per_page(source: Path):
         except Exception:
             pass
 
-    # 3. pdftotext CLI (Poppler)
     if which_cached("pdftotext", shutil.which):
         try:
             code, stdout, stderr = run_command_output(["pdftotext", src_str, "-"])
@@ -380,7 +364,6 @@ def _render_pdf_pages_subset_to_temp_images(source: Path, page_numbers: list):
     resolved_temp = temp_dir.resolve()
 
     try:
-        # 1. PyMuPDF (fitz)
         fitz = pdf_engine._get_fitz()
         if fitz is not None:
             try:
@@ -400,7 +383,6 @@ def _render_pdf_pages_subset_to_temp_images(source: Path, page_numbers: list):
             except Exception:
                 _clear_temp_pngs(temp_dir)
 
-        # 2. pdftoppm single-page rendering (parallel across missing pages)
         if which_cached("pdftoppm", shutil.which):
             def _ppm_one(pno):
                 if is_current_request_cancelled():
@@ -427,7 +409,6 @@ def _render_pdf_pages_subset_to_temp_images(source: Path, page_numbers: list):
             for item in list(temp_dir.iterdir()):
                 shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
 
-        # 3. Ghostscript single-page rendering (parallel across missing pages)
         if which_cached("gs", shutil.which):
             def _gs_one(pno):
                 if is_current_request_cancelled():
@@ -470,8 +451,7 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
     output = source.with_suffix(f".{target_ext.lower()}")
 
     temp_dir = None
-    ocr_sources = []
-    # For text-first / hybrid PDF extraction: prefilled_pages maps 0-based page idx -> digital text
+    # Page indices are zero-based here and one-based in the PDF renderers.
     prefilled_pages = None
     ocr_target_indices = None
 
@@ -484,12 +464,10 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
         if extracted_pages:
             digital_flags = [_is_meaningful_digital_text(t) for t in extracted_pages]
             if all(digital_flags):
-                # Pure digital PDF: bypass image rendering and OCR completely
                 prefilled_pages = [t.strip() for t in extracted_pages]
                 ocr_sources = []
                 ocr_target_indices = []
             elif any(digital_flags):
-                # Hybrid PDF: keep digital pages and OCR only scanned pages
                 prefilled_pages = [
                     t.strip() if is_dig else "" for t, is_dig in zip(extracted_pages, digital_flags)
                 ]
@@ -501,7 +479,6 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
                     ocr_sources = [page_map[i + 1] for i in scanned_zero_indices]
                     ocr_target_indices = scanned_zero_indices
                 else:
-                    # Fallback: render full PDF and only OCR the missing scanned indices
                     try:
                         temp_dir, all_pngs = _convert_pdf_to_temp_images(source)
                     except RuntimeError as e:
@@ -513,7 +490,6 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
                         prefilled_pages = None
                         ocr_sources = all_pngs
             else:
-                # Pure scanned PDF: fall through to full render + parallel OCR
                 try:
                     temp_dir, ocr_sources = _convert_pdf_to_temp_images(source)
                 except RuntimeError as e:
@@ -530,15 +506,12 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
         if is_current_request_cancelled():
             return ""
         text = ""
-        # 1. Try macOS Vision first (zero installation, hardware-accelerated)
         if HAS_MACOS_VISION:
             try:
                 text = _ocr_macos_native(ocr_src)
             except Exception:
-                # If there's an error, fallback to Tesseract
                 pass
 
-        # 2. Fallback/Standard option: Tesseract CLI
         if not text:
             if is_current_request_cancelled():
                 return ""
@@ -613,7 +586,6 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
 
         combined_text = "\n\n".join(page_texts)
 
-        # 3. Write/Compile extracted text to target format
         if target_ext in ("TXT", "MD"):
             with open(output, "w", encoding="utf-8") as f:
                 f.write(combined_text)
@@ -669,8 +641,7 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
                 def _typst_escape_string(text: str) -> str:
                     return text.replace("\\", "\\\\").replace('"', '\\"')
 
-                # 1. Prefer Pandoc with explicit `-f plain` so raw OCR text (e.g. `<tag>`, `#`, `$`)
-                #    is rendered literally instead of parsed as Markdown/HTML.
+                # Treat OCR text as plain text so markup characters print literally.
                 if which_cached("pandoc", shutil.which):
                     result = subprocess.run(
                         ["pandoc", "-f", "plain", str(temp_txt), "-o", str(temp_pdf), "--pdf-engine=typst"],
@@ -682,7 +653,6 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
                         temp_pdf = None
                         return True, ""
 
-                # 2. Typst fallback using quoted string literals (never raw .md markup)
                 if which_cached("typst", shutil.which):
                     fd_typ, temp_typ_path = tempfile.mkstemp(suffix="_ocr.typ")
                     os.close(fd_typ)
@@ -705,7 +675,6 @@ def convert_image_to_text(source_path, target_ext="TXT", **kwargs):
                         temp_pdf = None
                         return True, ""
 
-                # 3. Last resort: Pandoc `-f plain` with default PDF engine
                 if which_cached("pandoc", shutil.which):
                     result = subprocess.run(
                         ["pandoc", "-f", "plain", str(temp_txt), "-o", str(temp_pdf)],
@@ -734,14 +703,12 @@ def _ocr_macos_native(image_path: Path) -> str:
     if not HAS_MACOS_VISION:
         raise ImportError("macOS Vision is unavailable (install pyobjc-framework-Vision on unsupported setups)")
 
-    prefer_ane = False
-    try:
-        from customs.npu import get_npu_enabled
-        prefer_ane = get_npu_enabled()
-    except Exception:
-        prefer_ane = False
-
     if macos_vision.is_available():
+        try:
+            from customs.npu import get_npu_enabled
+            prefer_ane = get_npu_enabled()
+        except Exception:
+            prefer_ane = False
         return macos_vision.recognize_text(
             image_path, accurate=True, prefer_ane=prefer_ane
         )
@@ -755,7 +722,7 @@ def _ocr_macos_native(image_path: Path) -> str:
         request = VNRecognizeTextRequest.alloc().init()
         request.setRecognitionLevel_(0)  # 0 = Accurate, 1 = Fast
 
-        success, error = handler.performRequests_error_([request], None)
+        success, _ = handler.performRequests_error_([request], None)
         if not success:
             raise RuntimeError("macOS Vision OCR failed")
 

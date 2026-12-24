@@ -1,4 +1,3 @@
-import os
 import shutil
 import struct
 import subprocess
@@ -124,7 +123,6 @@ class TestPDFStructuralEngineAndParallelRender(unittest.TestCase):
         self.assertEqual(mock_qpdf.call_args[0][0][:3], ["qpdf", "--empty", "--pages"])
         self.assertTrue(out_pdf.exists())
 
-        # When qpdf and in-process parsers fail, combine_pdfs falls back to gs
         out_gs = self.dir_path / "out_gs.pdf"
 
         def fake_gs(cmd, **kwargs):
@@ -143,7 +141,6 @@ class TestPDFStructuralEngineAndParallelRender(unittest.TestCase):
         src = _make_text_pdf(self.dir_path / "book.pdf", [f"Chapter {i}" for i in range(1, 7)])
 
         with patch("modules.split.run_command", side_effect=AssertionError("Should split structurally without gs")):
-            # 1. Individual pages
             pages_dir = self.dir_path / "split_pages"
             res_pages = split.split_pdf(str(src), mode="pages", output_dir=str(pages_dir), interactive=False)
             self.assertEqual(res_pages, pages_dir)
@@ -151,7 +148,6 @@ class TestPDFStructuralEngineAndParallelRender(unittest.TestCase):
             self.assertEqual(gen_pages, [f"page_{i:03d}.pdf" for i in range(1, 7)])
             self.assertEqual(pdf_engine.get_pdf_page_count_fast(pages_dir / "page_003.pdf"), 1)
 
-            # 2. Custom ranges
             ranges_dir = self.dir_path / "split_ranges"
             res_ranges = split.split_pdf(
                 str(src), mode="ranges", ranges="1-2,3-4,5-6", output_dir=str(ranges_dir), interactive=False
@@ -161,7 +157,6 @@ class TestPDFStructuralEngineAndParallelRender(unittest.TestCase):
             self.assertEqual(gen_ranges, ["part_1_1-2.pdf", "part_2_3-4.pdf", "part_3_5-6.pdf"])
             self.assertEqual(pdf_engine.get_pdf_page_count_fast(ranges_dir / "part_2_3-4.pdf"), 2)
 
-            # 3. N parts
             parts_dir = self.dir_path / "split_parts"
             res_parts = split.split_pdf(
                 str(src), mode="parts", num_parts=2, output_dir=str(parts_dir), interactive=False
@@ -204,7 +199,6 @@ class TestPDFStructuralEngineAndParallelRender(unittest.TestCase):
             self.assertEqual(len(results), 2)
             self.assertTrue(all(r[2] for r in results))
 
-        # Cancellation prevents work
         cancel_evt = threading.Event()
         cancel_evt.set()
         set_request_context("cancel_pdf_test", cancel_evt)
@@ -233,7 +227,6 @@ class TestPDFStructuralEngineAndParallelRender(unittest.TestCase):
         self.assertTrue(ok, err)
         pages = sorted(p.name for p in out_dir.glob("page_*.png"))
         self.assertEqual(pages, [f"page_{i:03d}.png" for i in range(1, 11)])
-        # Verify parallel chunking via -dFirstPage / -dLastPage across multiple workers
         self.assertGreaterEqual(len(gs_cmds), 2)
         self.assertTrue(all(any(a.startswith("-dFirstPage=") for a in c) for c in gs_cmds))
         self.assertTrue(all(any(a.startswith("-dLastPage=") for a in c) for c in gs_cmds))
@@ -242,7 +235,6 @@ class TestPDFStructuralEngineAndParallelRender(unittest.TestCase):
         pdf = self.dir_path / "multi.pdf"
         pdf.write_bytes(b"%PDF-1.4 " + b"0" * 100)
 
-        # Test pdftoppm parallel chunking (>= 4 pages)
         ppm_cmds = []
 
         def fake_ppm(cmd, **kwargs):
@@ -268,7 +260,6 @@ class TestPDFStructuralEngineAndParallelRender(unittest.TestCase):
         produced = sorted(p.name for p in (out_ppm / "multi_images").glob("page_*.png"))
         self.assertEqual(produced, [f"page_{i:03d}.png" for i in range(1, 7)])
 
-        # Test mutool parallel chunking (>= 4 pages)
         mutool_cmds = []
 
         def fake_mutool(cmd, **kwargs):
@@ -467,7 +458,6 @@ class TestMultiCoreArchives(unittest.TestCase):
         src = self.dir_path / "file.txt"
         src.write_text("hello", encoding="utf-8")
 
-        # pigz primary fails -> falls back cleanly to tar -czf
         comp_cmds = []
 
         def fake_comp(cmd, cwd=None, env=None):
@@ -487,7 +477,6 @@ class TestMultiCoreArchives(unittest.TestCase):
         self.assertIn("--use-compress-program=pigz", comp_cmds[0])
         self.assertIn("-czf", comp_cmds[1])
 
-        # lbzip2 compress + decompress commands
         bz2_cmds = []
 
         def fake_bz2_comp(cmd, cwd=None, env=None):
@@ -530,7 +519,6 @@ class TestInProcessImageProcessing(unittest.TestCase):
     def test_fast_in_process_image_dimensions_and_exif_orientation(self):
         from PIL import Image
 
-        # 1. Plain PNG: read without invoking subprocess
         png = self.dir_path / "rect.png"
         Image.new("RGB", (320, 180), color=(20, 120, 220)).save(png)
         with patch("subprocess.run", side_effect=AssertionError("Must not invoke magick identify")):
@@ -538,7 +526,6 @@ class TestInProcessImageProcessing(unittest.TestCase):
             if sys.platform == "darwin" and macos_image.is_available():
                 self.assertEqual(macos_image.get_image_dimensions(png), (320, 180))
 
-        # 2. EXIF Orientation=6 JPEG: 200x100 stored pixels -> 100x200 oriented dimensions
         jpg = self.dir_path / "orient6.jpg"
         Image.new("RGB", (200, 100), color=(200, 40, 40)).save(jpg, format="JPEG")
         tiff = (
@@ -569,7 +556,6 @@ class TestInProcessImageProcessing(unittest.TestCase):
             save_kw["icc_profile"] = icc_bytes
         im.save(src, **save_kw)
 
-        # Crop to 1:1 (200x200) and scale 50% (100x100) + strip EXIF while preserving ICC, zero magick calls!
         with patch("modules.resize.run_command", side_effect=AssertionError("Should resize in-process without magick")):
             _, ok, err, _ = resize.resize_single_file(
                 src, method="1", scale_val=50.0, target_aspect="1:1", strip_metadata=True
@@ -587,7 +573,6 @@ class TestInProcessImageProcessing(unittest.TestCase):
     def test_in_process_image_conversion_webp_bmp_and_alpha_flatten(self):
         from PIL import Image
 
-        # Transparent PNG -> WEBP and -> JPG (flattened over white) without spawning sips/magick
         rgba_png = self.dir_path / "sprite.png"
         Image.new("RGBA", (64, 48), color=(0, 0, 0, 0)).save(rgba_png)
 
@@ -601,7 +586,6 @@ class TestInProcessImageProcessing(unittest.TestCase):
             with Image.open(self.dir_path / "sprite.bmp") as bmp_im:
                 self.assertEqual(bmp_im.getpixel((0, 0)), (255, 255, 255))
 
-            # Force non-CoreImage path to verify Pillow JPG white flattening directly
             with patch("modules.image.macos_image.is_available", return_value=False):
                 ok_jpg, err_jpg = image.convert_image(rgba_png, "JPG")
             self.assertTrue(ok_jpg, err_jpg)
@@ -610,7 +594,6 @@ class TestInProcessImageProcessing(unittest.TestCase):
                 self.assertGreaterEqual(min(r, g, b), 250)
 
     def test_coreimage_context_thread_local_caching_and_mocked_pyvips(self):
-        # Verify _MacOSBridge.get_context caches per-thread
         fake_bridge = object.__new__(macos_image._MacOSBridge)
         fake_bridge._thread_local = threading.local()
         fake_bridge.cls_cicontext = 100
@@ -634,7 +617,6 @@ class TestInProcessImageProcessing(unittest.TestCase):
         self.assertEqual(c1, c2)
         self.assertEqual(alloc_calls[0], 1)
 
-        # Different thread gets its own cached context
         other_ctx = []
         t = threading.Thread(target=lambda: other_ctx.append(fake_bridge.get_context()))
         t.start()
@@ -642,7 +624,6 @@ class TestInProcessImageProcessing(unittest.TestCase):
         self.assertEqual(alloc_calls[0], 2)
         self.assertNotEqual(other_ctx[0], c1)
 
-        # Mocked pyvips resize path
         src = self.dir_path / "vips_in.png"
         src.write_bytes(b"fake")
         out = self.dir_path / "vips_out.png"
@@ -672,7 +653,6 @@ class TestInProcessImageProcessing(unittest.TestCase):
         src = self.dir_path / "ci.png"
         src.write_bytes(b"corrupt")
 
-        # 1. CoreImage fast path succeeds
         def fake_ci_resize(s, o, tgt, cw, ch, fw, fh, strip_metadata=False):
             Path(o).write_bytes(b"ci-bytes")
             return True, ""
@@ -686,7 +666,6 @@ class TestInProcessImageProcessing(unittest.TestCase):
         self.assertTrue(ok, err)
         mock_ci.assert_called_once()
 
-        # 2. All in-process paths fail on corrupt bytes -> cleanly falls back to magick
         def fake_magick(cmd, **kwargs):
             Path(cmd[-1]).write_bytes(b"magick-bytes")
             return True, ""

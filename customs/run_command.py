@@ -55,9 +55,7 @@ def apply_ffmpeg_thread_limit(cmd: List[str]) -> List[str]:
 
 def which_cached(cmd: str, which_fn=None) -> Optional[str]:
     """
-    Cached wrapper around shutil.which keyed by (cmd, PATH).
-    Automatically bypasses the cache if shutil.which (or the caller's which_fn)
-    has been mocked/patched so unit tests continue to work transparently.
+    Cache command lookups by name and PATH only for the default resolver.
     """
     if (which_fn is not None and which_fn is not _ORIG_SHUTIL_WHICH) or (shutil.which is not _ORIG_SHUTIL_WHICH):
         return (which_fn or shutil.which)(cmd)
@@ -257,18 +255,15 @@ def send_to_trash(path):
             pass
 
     if sys.platform == "darwin":
-        # Attempt using `trash` CLI utility
         try:
             result = subprocess.run(["trash", str(path)], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=2.0)
             if result.returncode == 0:
                 _notify_trash()
                 return True
-        except FileNotFoundError:
-            pass
         except Exception:
             pass
             
-        # Fallback to AppleScript Finder delete only if not running headless / MCP request
+        # Finder can prompt for permission, so avoid it in unattended sessions.
         is_headless = (
             CURRENT_REQUEST_ID.get() is not None
             or os.environ.get("CONVERGENT_HEADLESS") == "1"
@@ -288,29 +283,22 @@ def send_to_trash(path):
         return False
 
     elif sys.platform.startswith("linux"):
-        # Attempt using `gio trash`
         try:
             result = subprocess.run(["gio", "trash", str(path)], capture_output=True, stdin=subprocess.DEVNULL, text=True)
             if result.returncode == 0:
                 _notify_trash()
                 return True
-        except FileNotFoundError:
-            pass
         except Exception:
             pass
 
-        # Fallback to `trash-put` from trash-cli
         try:
             result = subprocess.run(["trash-put", str(path)], capture_output=True, stdin=subprocess.DEVNULL, text=True)
             if result.returncode == 0:
                 _notify_trash()
                 return True
-        except FileNotFoundError:
-            pass
         except Exception:
             pass
 
-        # Warning when both fail on Linux
         try:
             from customs.console import console
             console.print(f"[yellow]⚠ Warning: Could not trash '{path.name}'. Make sure 'trash-cli' or 'gio' is installed.[/yellow]")

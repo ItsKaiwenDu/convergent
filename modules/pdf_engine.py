@@ -1,10 +1,4 @@
-"""Fast structural PDF engine with automatic fallback.
-
-Provides direct PDF page-count, structural merge, structural split, and
-embedded text extraction using the fastest available local backend:
-  qpdf / PyMuPDF (fitz) / pikepdf / pypdf
-with graceful fallback so callers can always fall back to Ghostscript (`gs`).
-"""
+"""Count, merge, and split PDF pages using local PDF libraries or command-line tools."""
 
 from __future__ import annotations
 
@@ -16,7 +10,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 from customs.run_command import is_current_request_cancelled, run_command, which_cached
 
@@ -108,14 +102,8 @@ def get_pdf_page_count_fast(path, *, allow_subprocess: bool = True) -> int:
         tried_in_process = True
         try:
             reader = pypdf.PdfReader(path_str)
-            if reader.is_encrypted:
-                decrypted = False
-                try:
-                    decrypted = bool(reader.decrypt(""))
-                except Exception:
-                    decrypted = False
-                if not decrypted:
-                    raise RuntimeError("Encrypted PDF")
+            if reader.is_encrypted and not reader.decrypt(""):
+                raise RuntimeError("Encrypted PDF")
             n = len(reader.pages)
             if n > 0:
                 return n
@@ -126,9 +114,7 @@ def get_pdf_page_count_fast(path, *, allow_subprocess: bool = True) -> int:
         return 0
 
     try:
-        # Only invoke qpdf subprocess when no in-process Python PDF library was available
-        # (if an in-process parser already tried and rejected corrupt/dummy bytes, skip
-        # straight to mdls/gs which also preserves lenient gs fallback).
+        # Skip qpdf after an in-process parser already rejected the file; fall through to lenient mdls/gs.
         if not tried_in_process and which_cached("qpdf", shutil.which):
             try:
                 res = subprocess.run(
@@ -200,7 +186,6 @@ def merge_pdfs_fast(pdf_files: Sequence[Path], dest_path: Path) -> Tuple[bool, s
 
     last_err = ""
 
-    # 1. qpdf CLI (C++ structural merge, fastest for large PDFs)
     if which_cached("qpdf", shutil.which):
         cmd = ["qpdf", "--empty", "--pages"] + [str(f) for f in files] + ["--", str(dest)]
         ok, err = run_command(cmd)
@@ -210,7 +195,6 @@ def merge_pdfs_fast(pdf_files: Sequence[Path], dest_path: Path) -> Tuple[bool, s
         if err:
             last_err = err
 
-    # 2. PyMuPDF (fitz)
     fitz = _get_fitz()
     if fitz is not None:
         try:
@@ -234,7 +218,6 @@ def merge_pdfs_fast(pdf_files: Sequence[Path], dest_path: Path) -> Tuple[bool, s
             last_err = str(exc)
             _cleanup_partial(dest)
 
-    # 3. pikepdf (libqpdf C++ bindings)
     pikepdf = _get_pikepdf()
     if pikepdf is not None:
         try:
@@ -256,7 +239,6 @@ def merge_pdfs_fast(pdf_files: Sequence[Path], dest_path: Path) -> Tuple[bool, s
             last_err = str(exc)
             _cleanup_partial(dest)
 
-    # 4. pypdf (pure Python structural merge, already installed)
     pypdf = _get_pypdf()
     if pypdf is not None:
         try:
@@ -302,7 +284,6 @@ def split_pdf_pages_fast(source: Path, staging_dir: Path) -> Tuple[bool, List[Pa
     if is_current_request_cancelled():
         return False, [], "Operation cancelled."
 
-    # 1. qpdf --split-pages
     if which_cached("qpdf", shutil.which):
         raw_out = staging / "qpdf_page.pdf"
         ok, err = run_command(["qpdf", "--split-pages", str(src), str(raw_out)])
@@ -322,7 +303,6 @@ def split_pdf_pages_fast(source: Path, staging_dir: Path) -> Tuple[bool, List[Pa
         if err:
             last_err = err
 
-    # 2. PyMuPDF (fitz)
     fitz = _get_fitz()
     if fitz is not None:
         try:
@@ -350,7 +330,6 @@ def split_pdf_pages_fast(source: Path, staging_dir: Path) -> Tuple[bool, List[Pa
             last_err = str(exc)
             _clear_dir_pdfs(staging)
 
-    # 3. pikepdf
     pikepdf = _get_pikepdf()
     if pikepdf is not None:
         try:
@@ -376,7 +355,6 @@ def split_pdf_pages_fast(source: Path, staging_dir: Path) -> Tuple[bool, List[Pa
             last_err = str(exc)
             _clear_dir_pdfs(staging)
 
-    # 4. pypdf (opens PDF once and extracts all pages in-process)
     pypdf = _get_pypdf()
     if pypdf is not None:
         try:
@@ -427,7 +405,6 @@ def split_pdf_ranges_fast(
     if is_current_request_cancelled():
         return True, []
 
-    # 1. qpdf CLI (parallel across ranges)
     if which_cached("qpdf", shutil.which):
         def _run_qpdf_one(spec):
             part_idx, start, end, out_file = spec
@@ -472,7 +449,6 @@ def split_pdf_ranges_fast(
         if any(ok for (_, _, ok, _, _) in raw_results):
             return True, [(p, f, ok, err) for (p, f, ok, err, canc) in raw_results if not canc]
 
-    # 2. PyMuPDF (fitz) - open once
     fitz = _get_fitz()
     if fitz is not None:
         try:
@@ -504,7 +480,6 @@ def split_pdf_ranges_fast(
         except Exception:
             pass
 
-    # 3. pikepdf - open once
     pikepdf = _get_pikepdf()
     if pikepdf is not None:
         try:
@@ -537,7 +512,6 @@ def split_pdf_ranges_fast(
         except Exception:
             pass
 
-    # 4. pypdf - open once
     pypdf = _get_pypdf()
     if pypdf is not None:
         try:

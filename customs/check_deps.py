@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import subprocess
 import sys
-import re
 import shutil
 import os
 import shlex
@@ -10,56 +9,6 @@ from pathlib import Path
 
 from customs.console import console, get_char
 from customs.run_command import which_cached, clear_which_cache
-
-def get_command_output(cmd):
-    try:
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        return result.stdout.strip()
-    except FileNotFoundError:
-        return None
-
-def get_imagemagick_version():
-    output = get_command_output(["magick", "-version"])
-    if not output:
-        output = get_command_output(["convert", "-version"])
-    if output:
-        match = re.search(r"Version: ImageMagick ([\d\.\-]+)", output)
-        return match.group(1) if match else "Found"
-    return None
-
-def get_libreoffice_version():
-    import os
-    soffice_path = None
-    if sys.platform == "darwin":
-        app_path = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
-        if os.path.exists(app_path):
-            soffice_path = app_path
-            
-    if not soffice_path:
-        soffice_path = which_cached("soffice", shutil.which) or which_cached("libreoffice", shutil.which)
-        
-    if soffice_path:
-        output = get_command_output([soffice_path, "--version"])
-        if output:
-            match = re.search(r"LibreOffice ([\d\.]+)", output)
-            return match.group(1) if match else "Found"
-    return None
-
-def get_whisper_version():
-    import os
-    candidates = [
-        "whisper-cli",
-        "whisper-cpp",
-        "whisper.cpp",
-        "whisper",
-    ]
-    for cand in candidates:
-        if which_cached(cand, shutil.which):
-            return "Found"
-    for p in ["/opt/homebrew/bin/whisper-cli", "/opt/homebrew/bin/whisper-cpp", "/usr/local/bin/whisper-cli"]:
-        if os.path.exists(p) and os.access(p, os.X_OK):
-            return "Found"
-    return None
 
 DEPENDENCIES = {
     "ffmpeg": ("FFmpeg", ("ffmpeg", "ffprobe")),

@@ -5,10 +5,8 @@ import time
 import uuid
 import tempfile
 import datetime
-import shlex
 import shutil
 import concurrent.futures
-import multiprocessing
 import contextvars
 import threading
 from pathlib import Path
@@ -24,7 +22,6 @@ from customs.run_command import (
 from customs.check_deps import MissingDependencyError
 from customs.hwaccel import get_optimal_workers
 
-_ORIG_SEND_TO_TRASH = send_to_trash
 _TMP_DIR_CACHE = {}
 _TMP_DIR_LOCK = threading.Lock()
 
@@ -174,10 +171,8 @@ def normalize_format_alias(fmt: str) -> str:
 
 def get_convergent_tmp_dir() -> Path:
     """
-    Returns ~/.convergent/tmp directory, ensuring it exists and is writable.
-    Falls back to system temp directory if ~/.convergent cannot be created or written to (e.g. permission denied).
-    Replaces repo-root .convergent_tmp to avoid modifying repo and avoid permission errors in read-only installs.
-    Caches the probed directory per Path.home() so repeated calls avoid filesystem probe churn.
+    Cache a writable staging directory per home directory. Use system temp
+    if ~/.convergent/tmp is unavailable.
     """
     home_key = str(Path.home())
     with _TMP_DIR_LOCK:
@@ -213,6 +208,13 @@ def get_expected_output_path(source_file: Path, target_format: str, output_dir: 
     return parent / f"{source_file.stem}.{target_upper.lower()}"
 
 
+def _needs_same_format_conversion(source_fmt, strip_metadata, ocr):
+    return (
+        (strip_metadata and source_fmt in ("JPG", "PNG", "WEBP", "TIF", "BMP", "HEIC", "HEIF", "AVIF"))
+        or (ocr and source_fmt == "PDF")
+    )
+
+
 def process_single_file(conv, f, target_format, fps=None, bitrate=None, md_pdf_mode=None, strip_metadata=False, ocr=False, stt=False, model="base", language=None, hwaccel="auto", dpi=None, output_dir=None, explicit_output_file=None, overwrite=True):
     """
     Processes a single file conversion using provided Converter instance.
@@ -231,27 +233,21 @@ def process_single_file(conv, f, target_format, fps=None, bitrate=None, md_pdf_m
 
     if target_format not in conv.formats.get(source_fmt, []):
         duration = time.perf_counter() - start_time
-        if source_fmt == target_format:
-            if strip_metadata and source_fmt in ("JPG", "PNG", "WEBP", "TIF", "BMP", "HEIC", "HEIF", "AVIF"):
-                pass
-            elif ocr and source_fmt == "PDF":
-                pass
-            elif is_distinct_dest:
-                if (output_file.exists() or output_file.is_symlink()) and not overwrite and not _is_same_path(output_file, f):
-                    return f.name, False, f"Destination already exists: {output_file.name}. Choose another output path or set overwrite=True.", duration
-                try:
-                    output_file.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(f, output_file)
-                    return f.name, True, "", duration
-                except Exception as e:
-                    return f.name, False, f"Failed to copy file to destination: {e}", duration
-            else:
-                return f.name, True, "Skipped (Same format)", duration
-        else:
+        if source_fmt != target_format:
             return f.name, False, f"Target {target_format} not supported for {source_fmt}", duration
+        if not _needs_same_format_conversion(source_fmt, strip_metadata, ocr):
+            if not is_distinct_dest:
+                return f.name, True, "Skipped (Same format)", duration
+            if (output_file.exists() or output_file.is_symlink()) and not overwrite and not _is_same_path(output_file, f):
+                return f.name, False, f"Destination already exists: {output_file.name}. Choose another output path or set overwrite=True.", duration
+            try:
+                output_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, output_file)
+                return f.name, True, "", duration
+            except Exception as e:
+                return f.name, False, f"Failed to copy file to destination: {e}", duration
 
     success = False
-    error = ""
     extra_kwargs = {}
     if output_dir and not explicit_output_file:
         extra_kwargs["output_dir"] = output_dir
@@ -410,14 +406,10 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
         return []
 
     same_format_skipped_count = 0
-    image_strip_formats = ("JPG", "PNG", "WEBP", "TIF", "BMP", "HEIC", "HEIF", "AVIF")
     remaining_files = []
     for f in files:
         src_fmt = normalize_format_alias(f.suffix.lower()[1:])
-        needs_same_fmt_work = (
-            (strip_metadata and src_fmt in image_strip_formats)
-            or (ocr and src_fmt == "PDF")
-        )
+        needs_same_fmt_work = _needs_same_format_conversion(src_fmt, strip_metadata, ocr)
         is_distinct = (out_dir_path is not None and out_dir_path != f.parent.resolve())
         if src_fmt == target_format and not needs_same_fmt_work and (skip_same_format or (has_dir_path and not is_distinct)):
             same_format_skipped_count += 1
@@ -434,7 +426,7 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
         console.print(f"[bold green]All {same_format_skipped_count} file(s) already in {target_format} format and were skipped.[/bold green]")
         return []
 
-    # Pre-compute stem disambiguation target_map before cache pre-filtering and conflict detection
+    # Cache lookups and collision checks must use the same disambiguated paths.
     dest_counts = {}
     natural_targets = {}
     for f in files:
@@ -465,39 +457,32 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
         target_map[f] = candidate
         claimed_targets.add(candidate)
 
-    # Content-Addressable Cache pre-filter (automatic by default, bypass via --no-cache)
-    cached_count = 0
-    cached_skipped_files = []  # list of (src, out, reason)
+    cached_outputs = []
     cache_mgr = None
+    params_for_cache = {
+        "target": target_format,
+        "fps": fps,
+        "bitrate": bitrate,
+        "md_pdf_mode": md_pdf_mode,
+        "strip_metadata": strip_metadata,
+        "ocr": ocr,
+        "stt": stt,
+        "model": model,
+        "language": language,
+        "dpi": dpi,
+    }
     if use_cache:
         try:
             from customs.cache import CacheManager
             cache_mgr = CacheManager()
-            params_for_cache = {
-                "target": target_format,
-                "fps": fps,
-                "bitrate": bitrate,
-                "md_pdf_mode": md_pdf_mode,
-                "strip_metadata": strip_metadata,
-                "ocr": ocr,
-                "stt": stt,
-                "model": model,
-                "language": language,
-                "dpi": dpi,
-            }
             remaining_after_cache = []
-            check_pairs = [
-                (f, target_map.get(f, get_expected_output_path(f, target_format, output_dir=out_dir_path)))
-                for f in files
-            ]
+            check_pairs = [(f, target_map[f]) for f in files]
             batch_results = cache_mgr.check_batch(check_pairs, params_for_cache)
             for f, out_path, is_valid, reason in batch_results:
                 if is_valid:
-                    cached_count += 1
-                    cached_skipped_files.append((f, out_path, reason))
+                    cached_outputs.append(out_path)
                     if cached_out_list is not None:
                         cached_out_list.append(str(out_path.resolve()))
-                    # Keep success_map in sync for move/undo flows – treat cached outputs as "converted" for post-actions
                     if isinstance(success_map, dict):
                         if not _is_same_path(out_path, f):
                             success_map[out_path] = f
@@ -507,8 +492,8 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                         pass
                 else:
                     remaining_after_cache.append(f)
-            if cached_count > 0:
-                console.print(f"[bold cyan]⚡ Cache: {cached_count} file(s) already up-to-date, skipping...[/bold cyan]")
+            if cached_outputs:
+                console.print(f"[bold cyan]⚡ Cache: {len(cached_outputs)} file(s) already up-to-date, skipping...[/bold cyan]")
             files = remaining_after_cache
             if not files:
                 if cache_mgr:
@@ -516,27 +501,22 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                         cache_mgr.close()
                     except Exception:
                         pass
-                if cached_skipped_files:
-                    console.print(f"[bold green]✓ All {cached_count} file(s) cached — no conversion needed.[/bold green]")
-                    return [out for _, out, _ in cached_skipped_files]
-                return []
+                if cached_outputs:
+                    console.print(f"[bold green]✓ All {len(cached_outputs)} file(s) cached — no conversion needed.[/bold green]")
+                return cached_outputs
         except Exception as e:
-            # Cache failures must never break conversion
+            if cache_mgr:
+                try:
+                    cache_mgr.close()
+                except Exception:
+                    pass
+                cache_mgr = None
             try:
                 console.print(f"[dim]Cache check failed ({e}), proceeding without cache.[/dim]")
             except Exception:
                 pass
-            # Ensure files list unchanged if cache init failed
-            # (already filtered partially – if error after filtering, keep remaining)
-            if 'remaining_after_cache' not in locals():
-                pass
 
     final_files = []
-    skipped_count = 0
-    batch_start_time = time.perf_counter()
-    success_count = 0
-    fail_count = 0
-    converted_files = []
     failed_files = []
     completed_files = set()
     
@@ -545,7 +525,7 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
 
     conflicts = []
     for f in files:
-        output = target_map.get(f, get_expected_output_path(f, target_format, output_dir=out_dir_path))
+        output = target_map[f]
         if (output.exists() or output.is_symlink()) and not _is_same_path(output, f):
             conflicts.append((f, output))
 
@@ -630,7 +610,7 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
             return candidate_output
 
         for f in files:
-            output = target_map.get(f, get_expected_output_path(f, target_format, output_dir=out_dir_path))
+            output = target_map[f]
             is_conflict = (output.exists() or output.is_symlink()) and not _is_same_path(output, f)
             if is_conflict and not overwrite and not skip and not keep_all:
                 console.print(f"\n[bold yellow]⚠  File already exists: {output.name}[/bold yellow]")
@@ -656,18 +636,11 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                         console.print()
                         skip = True
                         break
-                    elif choice == 'k':
+                    elif choice in ('k', 'K'):
                         console.print()
+                        keep_all = choice == 'K'
                         candidate_output = _make_keep_both_target(f, output)
-                        if candidate_output is not None:
-                            console.print(f"   [dim]Will save as: {candidate_output.name}[/dim]")
-                        break
-                    elif choice == 'K':
-                        console.print()
-                        keep_all = True
-                        candidate_output = _make_keep_both_target(f, output)
-                        if candidate_output is not None:
-                            console.print(f"   [dim]Will save as: {candidate_output.name}[/dim]")
+                        console.print(f"   [dim]Will save as: {candidate_output.name}[/dim]")
                         break
                     elif choice.lower() == 'c':
                         console.print()
@@ -734,14 +707,8 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
         fail_count = 0
         batch_start_time = time.perf_counter()
         converted_files = []
-        failed_files = []
-        completed_files = set()
 
-        for f in files:
-            if f not in target_map:
-                target_map[f] = get_expected_output_path(f, target_format, output_dir=out_dir_path)
-
-        # Schedule largest files first to minimize tail stragglers in parallel batches
+        # Start large files first to keep workers busy near the end of a batch.
         def _safe_file_size(p: Path) -> int:
             try:
                 return p.stat().st_size
@@ -749,7 +716,7 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                 return 0
 
         scheduled_files = sorted(files, key=_safe_file_size, reverse=True) if len(files) > 1 else list(files)
-        effective_jobs = min(jobs, len(scheduled_files)) if scheduled_files else 1
+        effective_jobs = min(jobs, len(scheduled_files))
         child_threads = compute_child_thread_limit(effective_jobs)
         pending_cache_saves = 0
         _CACHE_FLUSH_INTERVAL = 50
@@ -763,12 +730,10 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                 ctx = contextvars.copy_context()
                 if child_threads is not None:
                     ctx.run(CURRENT_CHILD_THREADS.set, child_threads)
-                exp_target = target_map.get(f)
                 kw = dict(proc_kwargs)
-                if out_dir_path:
-                    kw["overwrite"] = overwrite or (f in approved_overwrites)
-                if exp_target and not _is_same_path(exp_target, get_expected_output_path(f, target_format, output_dir=out_dir_path)):
-                    kw["explicit_output_file"] = exp_target
+                if not _is_same_path(target_map[f], natural_targets[f]):
+                    kw["explicit_output_file"] = target_map[f]
+                if out_dir_path or "explicit_output_file" in kw:
                     kw["overwrite"] = overwrite or (f in approved_overwrites)
                 fut = executor.submit(
                     ctx.run, process_single_file, conv, f, target_format,
@@ -778,24 +743,11 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                 futures[fut] = f
             return futures
 
-        params_for_cache_resolved = params_for_cache if 'params_for_cache' in locals() else {
-            "target": target_format,
-            "fps": fps,
-            "bitrate": bitrate,
-            "md_pdf_mode": md_pdf_mode,
-            "strip_metadata": strip_metadata,
-            "ocr": ocr,
-            "stt": stt,
-            "model": model,
-            "language": language,
-            "dpi": dpi,
-        }
-
         def _save_to_cache(orig_file, out_path):
             nonlocal pending_cache_saves
             if use_cache and cache_mgr:
                 try:
-                    cache_mgr.save(orig_file, out_path, params_for_cache_resolved, commit=False)
+                    cache_mgr.save(orig_file, out_path, params_for_cache, commit=False)
                     pending_cache_saves += 1
                     if pending_cache_saves >= _CACHE_FLUSH_INTERVAL:
                         cache_mgr.flush()
@@ -834,7 +786,7 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                             name, success, error, duration = future.result()
                             if success:
                                 success_count += 1
-                                out_path = target_map.get(orig_file, get_expected_output_path(orig_file, target_format, output_dir=out_dir_path))
+                                out_path = target_map[orig_file]
                                 converted_files.append(out_path)
                                 if isinstance(success_map, dict):
                                     if not _is_same_path(out_path, orig_file):
@@ -860,7 +812,6 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                             fut.cancel()
                         raise
         else:
-            # Parallel execution even on systems without rich
             with concurrent.futures.ThreadPoolExecutor(max_workers=effective_jobs) as executor:
                 futures = _submit_batch(executor)
                 try:
@@ -874,7 +825,7 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                         name, success, error, duration = future.result()
                         if success:
                             success_count += 1
-                            out_path = target_map.get(orig_file, get_expected_output_path(orig_file, target_format, output_dir=out_dir_path))
+                            out_path = target_map[orig_file]
                             converted_files.append(out_path)
                             if isinstance(success_map, dict):
                                 if not _is_same_path(out_path, orig_file):
@@ -905,7 +856,6 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
                     failed_details.append({"file": str(f), "name": f.name, "error": str(e)})
         raise
     except KeyboardInterrupt:
-        # For fallback mode or general handling, gather remaining uncompleted files
         for f in files:
             if f not in completed_files:
                 failed_files.append(f)
@@ -928,8 +878,8 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
         f"[bold green]✓ {success_count} converted[/bold green]",
         f"[bold red]✗ {fail_count} failed[/bold red]"
     ]
-    if cached_count > 0:
-        summary_parts.append(f"[bold cyan]↷ {cached_count} cached[/bold cyan]")
+    if cached_outputs:
+        summary_parts.append(f"[bold cyan]↷ {len(cached_outputs)} cached[/bold cyan]")
     total_skipped_count = skipped_count + same_format_skipped_count
     if total_skipped_count > 0:
         summary_parts.append(f"[bold yellow]↷ {total_skipped_count} skipped[/bold yellow]")
@@ -937,17 +887,11 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
     
     console.print(f"\n{', '.join(summary_parts)}")
 
-    # Include cached outputs in returned list so post-move/undo sees them
-    if use_cache and cached_skipped_files:
-        try:
-            cached_outs = [out for _, out, _ in cached_skipped_files]
-            # Avoid duplicates if some were reconverted (shouldn't happen)
-            for co in cached_outs:
-                if co not in converted_files:
-                    converted_files.append(co)
-        except Exception:
-            pass
-    
+    # Undo also applies to outputs served from the cache.
+    for output in cached_outputs:
+        if output not in converted_files:
+            converted_files.append(output)
+
     if failed_files and interactive and sys.stdin.isatty():
         console.print(f"\n[bold yellow]Retry {len(failed_files)} failed file(s)? (y/n): [/bold yellow]", end="")
         choice = get_char("")
@@ -966,7 +910,7 @@ def process(conv, console, get_char, source_formats, target_format, paths, fps=N
     return converted_files
 
 
-def prompt_move_files(console, get_char, get_input, file_paths, original_files=None):
+def prompt_move_files(console, get_char, file_paths, original_files=None):
     """
     Prompts user for post-conversion options: delete original files, undo (trash outputs), or quit.
     """
@@ -989,7 +933,7 @@ def prompt_move_files(console, get_char, get_input, file_paths, original_files=N
                 existing_objs.append(path_obj)
         if not existing_objs:
             return 0
-        if send_to_trash is _ORIG_SEND_TO_TRASH and len(existing_objs) > 1:
+        if len(existing_objs) > 1:
             trash_results = send_many_to_trash(existing_objs)
         else:
             trash_results = {p: send_to_trash(p) for p in existing_objs}
@@ -1024,7 +968,6 @@ def prompt_move_files(console, get_char, get_input, file_paths, original_files=N
         get_char("\nPress any key to continue...")
     elif choice.lower() == 'q':
         console.print()
-        import sys
         sys.exit(0)
     else:
         console.print()
@@ -1062,7 +1005,7 @@ def process_stream(conv, console, source_format, target_format, input_path=None,
             console.print("[bold red]Error: Received empty input data from stream/file.[/bold red]")
             return False
 
-        fname, success, err, duration = conv.process_single_file(
+        _, success, err, _ = conv.process_single_file(
             temp_source,
             target_format.upper(),
             fps=fps,

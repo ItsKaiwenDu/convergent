@@ -8,7 +8,6 @@ Convergent: Content-Addressable Conversion Cache (Checksum Skip)
 
 import concurrent.futures
 import hashlib
-import json
 import os
 import sqlite3
 import threading
@@ -18,11 +17,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 CACHE_DB_PATH = Path.home() / ".convergent_cache.sqlite"
-# Also support legacy .db name -> migrate / check both
 CACHE_DB_ALT = Path.home() / ".convergent_cache.db"
 
-DEFAULT_TTL_DAYS = 30.0  # Default cache expiration (30 days)
-MAX_CACHE_ENTRIES = 50000  # Cap cache entries to prevent unbounded growth
+DEFAULT_TTL_DAYS = 30.0
+MAX_CACHE_ENTRIES = 50000
 
 PARTIAL_THRESHOLD = 10 * 1024 * 1024  # 10 MB – above this, hash head+tail
 HEAD_TAIL_SIZE = 1 * 1024 * 1024  # 1 MB
@@ -117,32 +115,23 @@ def _row_to_entry(row) -> Dict:
     }
 
 
-def _blake2b_hex(data: bytes, digest_size: int = 16) -> str:
-    return hashlib.blake2b(data, digest_size=digest_size).hexdigest()
+def _blake2b_hex(data: bytes) -> str:
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
 def _params_to_string(params: Dict) -> str:
-    # Stable canonical representation
-    normalized = {}
-    for k, v in sorted(params.items()):
-        if v is None:
-            normalized[k] = ""
-        else:
-            normalized[k] = str(v)
-    return "|".join(f"{k}={normalized[k]}" for k in sorted(normalized.keys()))
+    return "|".join(f"{k}={'' if v is None else str(v)}" for k, v in sorted(params.items()))
 
 
 def get_params_hash(params: Dict) -> str:
     s = _params_to_string(params)
-    return _blake2b_hex(s.encode("utf-8"), digest_size=16)
+    return _blake2b_hex(s.encode("utf-8"))
 
 
 def get_file_fingerprint(path: Path) -> Tuple[str, float, int]:
     """
-    Returns (hash, mtime, size) for a file.
-    - For small files (< threshold): hash full file
-    - For large files: hash first 1MB + last 1MB + size str
-    Uses blake2b fast, digest_size 16 (128-bit) for speed.
+    Return (hash, mtime, size). Above PARTIAL_THRESHOLD, hash only the
+    first and last blocks plus the file size.
     """
     try:
         stat = path.stat()
@@ -171,9 +160,8 @@ def get_file_fingerprint(path: Path) -> Tuple[str, float, int]:
             h.update(str(size).encode("utf-8"))
         return h.hexdigest(), mtime, size
     except Exception:
-        # If hashing fails (permission, etc.), fallback to mtime+size hash
         fallback = f"{mtime}:{size}".encode("utf-8")
-        return _blake2b_hex(fallback, digest_size=16), mtime, size
+        return _blake2b_hex(fallback), mtime, size
 
 
 def make_cache_key(src_path: Path, params: Dict) -> str:
@@ -187,24 +175,12 @@ def make_cache_key(src_path: Path, params: Dict) -> str:
         resolved = str(src_path)
     params_str = _params_to_string(params)
     composite = f"{resolved}|{params_str}"
-    return _blake2b_hex(composite.encode("utf-8"), digest_size=16)
-
-
-def make_content_key(src_hash: str, params: Dict) -> str:
-    """Optional content-addressable key for dedup across paths (not primary)."""
-    params_h = get_params_hash(params)
-    return _blake2b_hex(f"{src_hash}|{params_h}".encode("utf-8"), digest_size=16)
+    return _blake2b_hex(composite.encode("utf-8"))
 
 
 class CacheManager:
     def __init__(self, db_path: Path = CACHE_DB_PATH, ttl_days: Optional[float] = None):
-        self.db_path = db_path
-        # Support migration from alt path if main doesn't exist
-        if not db_path.exists() and CACHE_DB_ALT.exists():
-            try:
-                self.db_path = CACHE_DB_ALT
-            except Exception:
-                pass
+        self.db_path = CACHE_DB_ALT if not db_path.exists() and CACHE_DB_ALT.exists() else db_path
 
         if ttl_days is None:
             env_ttl = os.environ.get("CONVERGENT_CACHE_TTL_DAYS")
@@ -274,7 +250,6 @@ class CacheManager:
             except Exception:
                 pass
 
-        # Opportunistic prune on startup (at most once per 24 hours)
         try:
             now = time.time()
             row = self.conn.execute("SELECT value FROM cache_meta WHERE key='last_pruned_at';").fetchone()
@@ -290,7 +265,7 @@ class CacheManager:
             pass
 
     def flush(self):
-        """Commits any pending un-committed SQLite writes."""
+        """Commit pending SQLite writes."""
         try:
             self.conn.commit()
         except Exception:
@@ -306,7 +281,7 @@ class CacheManager:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, *_exc_info):
         self.close()
 
     def __del__(self):
@@ -408,14 +383,12 @@ class CacheManager:
             except Exception:
                 return False, "output path mismatch", False
 
-        # Check output existence (file or dir for PDF->images)
         try:
             if not out_path.exists():
                 return False, "output missing", False
         except Exception:
             return False, "output missing", False
 
-        # Check output file/dir size and content integrity
         try:
             if out_path.is_file():
                 cur_out_stat = out_path.stat()
@@ -451,7 +424,7 @@ class CacheManager:
                         return False, "output item count mismatch", False
                 if entry.get("out_hash"):
                     manifest = sorted(f"{f.name}:{f.stat().st_size}:{int(f.stat().st_mtime_ns)}" for f in dir_items)
-                    cur_dir_hash = _blake2b_hex(";".join(manifest).encode("utf-8"), digest_size=16)
+                    cur_dir_hash = _blake2b_hex(";".join(manifest).encode("utf-8"))
                     if cur_dir_hash != entry["out_hash"]:
                         return False, "output content modified", False
         except Exception:
@@ -599,7 +572,7 @@ class CacheManager:
                     dir_files = [f for f in new_out_path.iterdir() if f.is_file()]
                     new_size = len(dir_files)
                     manifest = sorted(f"{f.name}:{f.stat().st_size}:{int(f.stat().st_mtime_ns)}" for f in dir_files)
-                    new_hash = _blake2b_hex(";".join(manifest).encode("utf-8"), digest_size=16)
+                    new_hash = _blake2b_hex(";".join(manifest).encode("utf-8"))
                 else:
                     new_size = None
                     new_hash = None
@@ -661,7 +634,7 @@ class CacheManager:
                     dir_files = [f for f in out_path.iterdir() if f.is_file()]
                     out_size = len(dir_files)
                     manifest = sorted(f"{f.name}:{f.stat().st_size}:{int(f.stat().st_mtime_ns)}" for f in dir_files)
-                    out_hash = _blake2b_hex(";".join(manifest).encode("utf-8"), digest_size=16)
+                    out_hash = _blake2b_hex(";".join(manifest).encode("utf-8"))
                 else:
                     out_size = None
                     out_hash = None
@@ -740,13 +713,6 @@ class CacheManager:
             pass
         return deleted
 
-    def clear(self):
-        try:
-            self.conn.execute("DELETE FROM entries;")
-            self.conn.commit()
-        except Exception:
-            pass
-
     def stats(self) -> Dict:
         """Returns statistics on cache database, TTL, and records."""
         try:
@@ -802,7 +768,6 @@ def clear_cache(db_path: Path = CACHE_DB_PATH):
                 removed.append(str(p))
         except Exception:
             pass
-    # Also clear WAL files
     for p in [CACHE_DB_PATH, CACHE_DB_ALT]:
         for suffix in ["-wal", "-shm"]:
             wal = Path(str(p) + suffix)

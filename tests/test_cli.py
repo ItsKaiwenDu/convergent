@@ -15,7 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import convergent
-from convergent import Converter, build_parser, prompt_paths
+from convergent import Converter, build_parser
 from customs import console as console_mod
 from customs import file_process, shortcut
 from modules import combine
@@ -512,13 +512,13 @@ class TestCLIFlow(unittest.TestCase):
         img_file = self.test_dir / "sample.jpg"
         img_file.write_bytes(b"dummy image content")
 
-        name, success, msg, dur = file_process.process_single_file(self.conv, img_file, "JPG", strip_metadata=False)
+        _, success, msg, _ = file_process.process_single_file(self.conv, img_file, "JPG", strip_metadata=False)
         self.assertTrue(success)
         self.assertEqual(msg, "Skipped (Same format)")
         self.assertTrue(img_file.exists())
 
         with patch.object(self.conv, "convert_image", return_value=(True, "")) as mock_convert:
-            name, success, msg, dur = file_process.process_single_file(self.conv, img_file, "JPG", strip_metadata=True)
+            _, success, msg, _ = file_process.process_single_file(self.conv, img_file, "JPG", strip_metadata=True)
             self.assertTrue(success)
             self.assertEqual(msg, "")
             self.assertTrue(img_file.exists())
@@ -628,7 +628,6 @@ class TestCLIFlow(unittest.TestCase):
         file_process.prompt_move_files(
             post_console,
             get_char=lambda p="": "\n",
-            get_input=lambda p="": "",
             file_paths=[out_file],
             original_files=[orig_file],
         )
@@ -643,7 +642,6 @@ class TestCLIFlow(unittest.TestCase):
         "ImageMagick or sips required",
     )
     def test_destination_before_operation_for_all_options(self):
-        # 1. Convert -> custom destination
         png_file = _make_sample_png(self.test_dir / "sample.png")
         convert_dest = self.test_dir / "convert_dest"
         out_io = StringIO()
@@ -667,7 +665,6 @@ class TestCLIFlow(unittest.TestCase):
         self.assertTrue((convert_dest / "sample.jpg").exists())
         mock_post.assert_called_once()
 
-        # 2. Combine TXT -> custom destination
         t1 = self.test_dir / "a.txt"
         t2 = self.test_dir / "b.txt"
         t1.write_text("one\n")
@@ -681,7 +678,6 @@ class TestCLIFlow(unittest.TestCase):
         self.assertEqual(Path(merged).resolve(), (combine_dest / "merged.txt").resolve())
         self.assertTrue((combine_dest / "merged.txt").exists())
 
-        # 3. Compress + Decompress -> custom destination
         compress_dest = self.test_dir / "compress_dest"
         comp_chars = ["6", "n"]
         comp_inputs = ["my_archive", str(compress_dest)]
@@ -711,7 +707,6 @@ class TestCLIFlow(unittest.TestCase):
         self.assertTrue(decomp_ok)
         self.assertTrue((decomp_dest / "a.txt").exists())
 
-        # 4. OCR + STT -> custom destination forwarded to conv.process
         ocr_dest = self.test_dir / "ocr_dest"
         with patch.object(self.conv, "process", return_value=[ocr_dest / "sample.txt"]) as mock_ocr, \
              patch("convergent.prompt_move_files"), \
@@ -752,10 +747,10 @@ class TestShortcutsAndPrompts(unittest.TestCase):
         output_io = StringIO()
         test_console = Console(file=output_io, force_terminal=False)
 
-        with patch("convergent.console", test_console), \
-             patch("convergent.get_input", return_value="/path/to/test"), \
-             patch("convergent.flush_stdin"):
-            paths = prompt_paths("convert", allow_folders=True)
+        paths = console_mod.prompt_paths(
+            "convert", allow_folders=True, console_obj=test_console,
+            get_input_func=lambda _: "/path/to/test", flush_stdin_func=lambda: None,
+        )
 
         self.assertEqual(paths, ["/path/to/test"])
         output = output_io.getvalue()
@@ -766,10 +761,10 @@ class TestShortcutsAndPrompts(unittest.TestCase):
         output_io = StringIO()
         test_console = Console(file=output_io, force_terminal=False)
 
-        with patch("convergent.console", test_console), \
-             patch("convergent.get_input", return_value="/path/to/doc.pdf"), \
-             patch("convergent.flush_stdin"):
-            paths = prompt_paths("split", allow_folders=False)
+        paths = console_mod.prompt_paths(
+            "split", allow_folders=False, console_obj=test_console,
+            get_input_func=lambda _: "/path/to/doc.pdf", flush_stdin_func=lambda: None,
+        )
 
         self.assertEqual(paths, ["/path/to/doc.pdf"])
         output = output_io.getvalue()
@@ -792,10 +787,10 @@ class TestShortcutsAndPrompts(unittest.TestCase):
         for action, allow_folders, expected_header in actions:
             output_io = StringIO()
             test_console = Console(file=output_io, force_terminal=False)
-            with patch("convergent.console", test_console), \
-                 patch("convergent.get_input", return_value="foo.txt"), \
-                 patch("convergent.flush_stdin"):
-                prompt_paths(action, allow_folders=allow_folders)
+            console_mod.prompt_paths(
+                action, allow_folders=allow_folders, console_obj=test_console,
+                get_input_func=lambda _: "foo.txt", flush_stdin_func=lambda: None,
+            )
             output = output_io.getvalue()
             self.assertIn(expected_header, output)
 
@@ -830,10 +825,10 @@ class TestShortcutsAndPrompts(unittest.TestCase):
         output_io = StringIO()
         test_console = Console(file=output_io, force_terminal=False)
 
-        with patch("convergent.console", test_console), \
-             patch("convergent.get_input", return_value="/path/to/folder"), \
-             patch("convergent.flush_stdin"):
-            paths = prompt_paths("add", allow_folders=True)
+        paths = console_mod.prompt_paths(
+            "add", allow_folders=True, console_obj=test_console,
+            get_input_func=lambda _: "/path/to/folder", flush_stdin_func=lambda: None,
+        )
 
         self.assertEqual(paths, ["/path/to/folder"])
         output = output_io.getvalue()
@@ -891,7 +886,6 @@ class TestShortcutsAndPrompts(unittest.TestCase):
                 MagicMock(),
                 lambda *a, **k: "",
                 lambda *a, **k: "1",
-                lambda *a, **k: "",
             )
 
         self.assertTrue(ok)
@@ -906,7 +900,6 @@ class TestShortcutsAndPrompts(unittest.TestCase):
             {"combine_type": "pdf"},
             [str(self.dir_path)],
             MagicMock(),
-            lambda *a, **k: "",
             lambda *a, **k: "",
             mock_move_sc,
             interactive=True,
@@ -958,9 +951,6 @@ class TestPasswordPromptAndMasking(unittest.TestCase):
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
     def test_get_password_masks_tty_input_and_handles_editing(self):
-        from customs import console as console_mod
-        from rich.console import Console
-
         # Simulate: "ab" + backspace + "c d" + enter -> "ac d"
         keystrokes = iter(["a", "b", "\x7f", "c", " ", "d", "\r"])
         fake_stdin = MagicMock()
@@ -981,19 +971,14 @@ class TestPasswordPromptAndMasking(unittest.TestCase):
         self.assertEqual(pwd, "ac d")
         rendered = out_io.getvalue()
         self.assertIn("Create Password: ", rendered)
-        # Plaintext characters must never be echoed
         self.assertNotIn("ac d", rendered)
         self.assertNotIn("ab", rendered)
-        # Mask asterisks and backspace erase sequence are written
         self.assertIn("*", rendered)
         self.assertIn("\b \b", rendered)
         mock_tty.setraw.assert_called_once_with(0)
         mock_termios.tcsetattr.assert_called_once()
 
     def test_get_password_ctrl_u_clears_and_ctrl_c_interrupts(self):
-        from customs import console as console_mod
-        from rich.console import Console
-
         # Ctrl+U clears "old", then types "new" + Enter
         keystrokes = iter(["o", "l", "d", "\x15", "n", "e", "w", "\n"])
         fake_stdin = MagicMock()
@@ -1015,7 +1000,6 @@ class TestPasswordPromptAndMasking(unittest.TestCase):
         self.assertNotIn("old", out_io.getvalue())
         self.assertNotIn("new", out_io.getvalue())
 
-        # Ctrl+C raises KeyboardInterrupt and restores terminal
         fake_stdin2 = MagicMock()
         fake_stdin2.isatty.return_value = True
         fake_stdin2.fileno.return_value = 0
@@ -1031,9 +1015,6 @@ class TestPasswordPromptAndMasking(unittest.TestCase):
             mock_termios2.tcsetattr.assert_called_once()
 
     def test_get_password_non_tty_preserves_spaces_without_echo(self):
-        from customs import console as console_mod
-        from rich.console import Console
-
         fake_stdin = StringIO("  my secret  \n")
         out_io = StringIO()
         test_console = Console(file=out_io, force_terminal=False)
@@ -1045,9 +1026,6 @@ class TestPasswordPromptAndMasking(unittest.TestCase):
         self.assertNotIn("my secret", out_io.getvalue())
 
     def test_prompt_new_password_confirms_and_retries_on_mismatch(self):
-        from customs import console as console_mod
-        from rich.console import Console
-
         prompts_seen = []
         answers = iter(["secret1", "secret2", "final_pw", "final_pw"])
         out_io = StringIO()
@@ -1066,9 +1044,6 @@ class TestPasswordPromptAndMasking(unittest.TestCase):
         self.assertIn("Passwords do not match", out_io.getvalue())
 
     def test_prompt_new_password_blank_cancels(self):
-        from customs import console as console_mod
-        from rich.console import Console
-
         out_io = StringIO()
         test_console = Console(file=out_io, force_terminal=False)
         res = console_mod.prompt_new_password(test_console, lambda p: "")
@@ -1077,7 +1052,6 @@ class TestPasswordPromptAndMasking(unittest.TestCase):
 
     @unittest.skipUnless(bool(shutil.which("zip") and shutil.which("unzip")), "zip/unzip required")
     def test_handle_compress_uses_password_confirmation_and_encrypts(self):
-        from rich.console import Console
         from modules import decompress
 
         src = self.test_dir / "note.txt"
@@ -1152,9 +1126,6 @@ class TestProgressBars(unittest.TestCase):
 
     @unittest.skipUnless(bool(shutil.which("zip") and shutil.which("unzip")), "zip/unzip required")
     def test_compress_and_decompress_render_progress_bars(self):
-        from rich.console import Console
-        from customs import console as console_mod
-
         src = self.test_dir / "hello.txt"
         src.write_text("progress test payload", encoding="utf-8")
         dest = self.test_dir / "out"
@@ -1202,8 +1173,7 @@ class TestProgressBars(unittest.TestCase):
         self.assertIn("100%", decomp_out)
 
     def test_combine_and_split_render_progress_bars(self):
-        from rich.console import Console
-        from modules import combine, split
+        from modules import split
 
         t1 = self.test_dir / "a.txt"
         t2 = self.test_dir / "b.txt"
@@ -1239,8 +1209,6 @@ class TestProgressBars(unittest.TestCase):
 
     def test_create_progress_disables_in_headless_or_mcp_mode(self):
         import os
-        from rich.console import Console
-        from customs import console as console_mod
         from customs.run_command import CURRENT_REQUEST_ID
 
         out_io = StringIO()

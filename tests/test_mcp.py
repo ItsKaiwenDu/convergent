@@ -11,7 +11,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -1546,16 +1546,14 @@ class TestMCPSpecializedTools(unittest.TestCase):
             record_split_generated_file(new_part)
             return out_dir
 
-        with patch("mcp_server.server.conv.split_pdf", side_effect=fake_split_pdf), \
-             patch("modules.split.send_to_trash") as mock_trash:
+        with patch("mcp_server.server.conv.split_pdf", side_effect=fake_split_pdf):
             res = split(file_path=str(dummy_pdf), mode="parts", num_parts=1, output_dir=str(out_dir))
         self.assertTrue(res["success"])
         self.assertEqual(res["count"], 1)
         self.assertEqual([Path(p).name for p in res["split_files"]], ["part_1_1-3.pdf"])
         self.assertFalse(stale1.exists())
         self.assertFalse(stale2.exists())
-        self.assertTrue(canary.exists())
-        mock_trash.assert_not_called()
+        self.assertEqual(canary.read_text(), "keep")
 
     def test_split_file_rejects_incompatible_modes_and_warns_ignored_args(self):
         vid = self.dir_path / "clip.mp4"

@@ -94,7 +94,6 @@ class TestResizeCore(unittest.TestCase):
         source.touch()
 
         with patch.object(resize, "get_image_dimensions", return_value=(100, 100)), \
-             patch.object(resize, "send_to_trash"), \
              patch.object(resize, "run_command", return_value=(True, "")) as mock_run:
             _, success, error, _ = resize.resize_single_file(
                 source,
@@ -117,7 +116,7 @@ class TestResizeCore(unittest.TestCase):
         dummy_mov = self.dir_path / "clip.mov"
         dummy_mov.touch()
 
-        with patch("modules.resize.get_video_dimensions", return_value=(1920, 1080)) as mock_dims, \
+        with patch("modules.resize._probe_video_stream", return_value=(1920, 1080, None)) as mock_dims, \
              patch("modules.resize.get_image_dimensions") as mock_img_dims, \
              patch("modules.resize.get_video_encoder", return_value=("h264_videotoolbox", ["-b:v", "8M"], "⚡ VideoToolbox")) as mock_enc, \
              patch("modules.resize.run_command", return_value=(True, "")) as mock_cmd, \
@@ -146,7 +145,7 @@ class TestResizeCore(unittest.TestCase):
             Path(cmd[-1]).write_bytes(b"resized")
             return True, ""
 
-        with patch("modules.resize.get_video_dimensions", return_value=(640, 480)), \
+        with patch("modules.resize._probe_video_stream", return_value=(640, 480, None)), \
              patch("modules.resize.get_video_encoder", return_value=(None, [], "")), \
              patch("modules.resize.run_command", side_effect=fake_run_command):
             _, ok, err, _ = resize.resize_single_file(avi, "w", 320, "5")
@@ -156,7 +155,7 @@ class TestResizeCore(unittest.TestCase):
     def test_resize_vaapi_pre_input_ordering(self):
         mp4 = self.dir_path / "vid.mp4"
         mp4.write_bytes(b"mp4")
-        with patch("modules.resize.get_video_dimensions", return_value=(640, 480)), \
+        with patch("modules.resize._probe_video_stream", return_value=(640, 480, None)), \
              patch("modules.resize.get_video_encoder", return_value=("h264_vaapi", [], "vaapi")), \
              patch("modules.resize.run_command", return_value=(True, "")) as mock_rcmd, \
              patch("shutil.move"):
@@ -188,27 +187,22 @@ class TestResizeCore(unittest.TestCase):
                 resize.parse_resolution(bad)
 
     def test_calculate_crop_and_scale_short_edge_resolution(self):
-        # Landscape downscale
         self.assertEqual(resize.calculate_crop_and_scale(3840, 2160, "r", 1080, "5"), (3840, 2160, 1920, 1080))
         self.assertEqual(resize.calculate_crop_and_scale(1920, 1080, "r", "720p", "5"), (1920, 1080, 1280, 720))
         self.assertEqual(resize.calculate_crop_and_scale(2560, 1080, "r", 720, "5"), (2560, 1080, 1707, 720))
 
-        # Portrait downscale (short edge is width)
         self.assertEqual(resize.calculate_crop_and_scale(2160, 3840, "r", 1080, "5"), (2160, 3840, 1080, 1920))
         self.assertEqual(resize.calculate_crop_and_scale(1080, 1920, "r", "720p", "5"), (1080, 1920, 720, 1280))
         self.assertEqual(resize.calculate_crop_and_scale(900, 1200, "r", 720, "5"), (900, 1200, 720, 960))
 
-        # Square downscale
         self.assertEqual(resize.calculate_crop_and_scale(2000, 2000, "r", 1080, "5"), (2000, 2000, 1080, 1080))
         self.assertEqual(resize.calculate_crop_and_scale(1000, 1000, "r", 720, "5"), (1000, 1000, 720, 720))
 
-        # Cap-only default (keep_lower_resolution=True): files at or below target stay unchanged
         self.assertEqual(resize.calculate_crop_and_scale(640, 360, "r", 720, "5"), (640, 360, 640, 360))
         self.assertEqual(resize.calculate_crop_and_scale(1280, 720, "r", 720, "5"), (1280, 720, 1280, 720))
         self.assertEqual(resize.calculate_crop_and_scale(720, 1280, "r", 720, "5"), (720, 1280, 720, 1280))
         self.assertEqual(resize.calculate_crop_and_scale(500, 500, "r", 720, "5"), (500, 500, 500, 500))
 
-        # Explicit upscale (keep_lower_resolution=False)
         self.assertEqual(
             resize.calculate_crop_and_scale(640, 360, "r", 720, "5", keep_lower_resolution=False),
             (640, 360, 1280, 720),
@@ -218,7 +212,6 @@ class TestResizeCore(unittest.TestCase):
             (360, 640, 720, 1280),
         )
 
-        # Aspect-ratio crop + short-edge resolution
         self.assertEqual(resize.calculate_crop_and_scale(3840, 2160, "r", 720, "9:16"), (1215, 2160, 720, 1280))
         self.assertEqual(resize.calculate_crop_and_scale(1920, 1080, "r", 720, "9:16"), (608, 1080, 608, 1080))
         # 1920x1080 cropped to 9:16 rounds width to 608, so 720 * (1080 / 608) = 1278.95 -> 1279 (1280 after video make_even)
@@ -230,7 +223,7 @@ class TestResizeCore(unittest.TestCase):
     def test_resize_single_file_resolution_cap_and_portrait_ffmpeg(self):
         small_vid = self.dir_path / "small.mp4"
         small_vid.write_bytes(b"mp4")
-        with patch("modules.resize.get_video_dimensions", return_value=(640, 360)), \
+        with patch("modules.resize._probe_video_stream", return_value=(640, 360, None)), \
              patch("modules.resize.run_command") as mock_run:
             _, ok, status, _ = resize.resize_single_file(
                 small_vid, method="r", scale_val=720, target_aspect="5", in_place_unchanged=True
@@ -241,7 +234,7 @@ class TestResizeCore(unittest.TestCase):
 
         portrait_vid = self.dir_path / "vertical.mp4"
         portrait_vid.write_bytes(b"mp4")
-        with patch("modules.resize.get_video_dimensions", return_value=(1080, 1920)), \
+        with patch("modules.resize._probe_video_stream", return_value=(1080, 1920, None)), \
              patch("modules.resize.get_video_encoder", return_value=("libx264", [], "")), \
              patch("modules.resize.run_command", return_value=(True, "")) as mock_run:
             _, ok, err, _ = resize.resize_single_file(
@@ -398,7 +391,7 @@ class TestResizeFPS(unittest.TestCase):
             char_inputs = ["1", "1", "2", "1"]
             text_inputs = ["50", ""]
 
-            with patch("modules.resize.get_video_dimensions", return_value=(1920, 1080)), \
+            with patch("modules.resize._probe_video_stream", return_value=(1920, 1080, None)), \
                  patch("modules.resize.resize_single_file", return_value=("test.mp4", True, "", 0.1)) as mock_resize, \
                  patch("customs.console.get_char", return_value="1"), \
                  patch("modules.resize.prompt_move_files"), \
@@ -410,6 +403,7 @@ class TestResizeFPS(unittest.TestCase):
                 )
                 self.assertEqual(mock_resize.call_args[1]["fps"], 30)
                 self.assertTrue(mock_resize.call_args[1]["keep_lower_fps"])
+                self.assertIsNone(mock_resize.call_args.kwargs["cached_fps"])
 
     @unittest.skipUnless(bool(shutil.which("ffmpeg") and shutil.which("ffprobe")), "FFmpeg/ffprobe required")
     def test_resize_folder_mixed_fps_cap_at_30_real_ffmpeg(self):
@@ -452,7 +446,7 @@ class TestResizeFPS(unittest.TestCase):
             self.assertAlmostEqual(resize.get_video_fps(v30), 30.0, delta=0.2)
 
             mock_move.assert_called_once()
-            self.assertEqual(mock_move.call_args[0][3], [v60_out])
+            self.assertEqual(mock_move.call_args[0][2], [v60_out])
             self.assertEqual(mock_move.call_args[1]["original_files"], [v60])
             self.assertIn("3 unchanged", out_io.getvalue())
 

@@ -57,23 +57,19 @@ class _NoOpProgress:
     def __init__(self, console_obj):
         self.console = console_obj
 
-    def add_task(self, description, total=None, **kwargs):
+    def add_task(self, *_args, **_kwargs):
         return 0
 
-    def update(self, task_id, **kwargs):
+    def update(self, *_args, **_kwargs):
         pass
 
-    def advance(self, task_id, advance=1):
+    def advance(self, *_args, **_kwargs):
         pass
 
 
 @contextmanager
 def create_progress(console_obj=None, enabled=True, show_remaining=True):
-    """Context manager yielding a Rich Progress bar or a no-op stub.
-
-    Automatically disables the live progress bar in headless/MCP contexts or when
-    `console_obj` is not a real Rich Console (e.g., MockConsole or MagicMock in tests).
-    """
+    """Disable live progress for headless requests and non-Rich consoles."""
     con = console_obj if console_obj is not None else console
     if not enabled or not HAS_RICH or Console is None or not isinstance(con, Console):
         yield _NoOpProgress(con)
@@ -105,17 +101,8 @@ def create_progress(console_obj=None, enabled=True, show_remaining=True):
         yield progress
 
 def set_stderr_mode(enabled=True):
-    global console
-    if enabled:
-        if isinstance(console, MockConsole):
-            console.file = sys.stderr
-        else:
-            console.file = sys.stderr
-    else:
-        if isinstance(console, MockConsole):
-            console.file = sys.stdout
-        else:
-            console.file = sys.stdout
+    console.file = sys.stderr if enabled else sys.stdout
+
 
 def get_input(prompt):
     try:
@@ -486,8 +473,7 @@ def clean_paths(path_str):
     if path_str == "-":
         return ["-"]
     
-    # If entire path_str exists as a single file or directory, treat it as one path.
-    # This prevents splitting a single path that has spaces but no quotes/escapes.
+    # An unquoted path can contain spaces. Check it before splitting.
     try:
         if os.path.exists(os.path.expanduser(path_str)):
             return [path_str]
@@ -495,9 +481,6 @@ def clean_paths(path_str):
         pass
         
     try:
-        # Handle shell-escaped paths, quoted paths, and multiple paths separated by spaces
-        # shlex.split correctly handles cases like 'History\ \&\ Practice.pdf'
-        # or multiple paths like '/path/1' '/path/2' or '/path/1 /path/2'
         if " " in path_str or "\\" in path_str or "'" in path_str or '"' in path_str:
             parts = shlex.split(path_str)
             if parts:
@@ -505,7 +488,6 @@ def clean_paths(path_str):
     except:
         pass
     
-    # Fallback to manual stripping of quotes if shlex fails or no special chars
     return [path_str.strip("'").strip('"').strip()]
 
 

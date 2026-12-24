@@ -69,7 +69,6 @@ def parse_audio_bitrate(bitrate):
         return True, None
     b_str = str(bitrate).strip()
 
-    # Megabit format: 1M, 0.256M, 1m, 1.5M -> convert to integer kbps
     m_match = re.match(r"^(\d+(?:\.\d+)?)[mM]$", b_str)
     if m_match:
         val_m = float(m_match.group(1))
@@ -78,7 +77,6 @@ def parse_audio_bitrate(bitrate):
         kbps = int(round(val_m * 1000))
         return True, f"{kbps}k"
 
-    # Kilobit format: 256k, 256K, 128.5k
     k_match = re.match(r"^(\d+(?:\.\d+)?)[kK]$", b_str)
     if k_match:
         val_k = float(k_match.group(1))

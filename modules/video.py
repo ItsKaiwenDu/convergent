@@ -63,38 +63,6 @@ def _probe_stream_codecs(source: Path):
         return None, None
 
 
-def _can_stream_copy(source: Path, target_upper: str) -> bool:
-    """Return True when source codecs can be losslessly stream-copied into target container."""
-    allowed = _STREAM_COPY_ALLOWLIST.get(target_upper)
-    if not allowed:
-        return False
-    v_codecs, a_codecs = _probe_stream_codecs(source)
-    if not v_codecs:
-        return False
-    allowed_v, allowed_a = allowed
-    return v_codecs.issubset(allowed_v) and a_codecs.issubset(allowed_a)
-
-
-_ORIGINAL_CAN_STREAM_COPY = _can_stream_copy
-
-
-def _plan_stream_copy(source: Path, target_upper: str):
-    """Return (copy_mode, v_codecs) where copy_mode is 'full', 'video_only', or 'none'."""
-    allowed = _STREAM_COPY_ALLOWLIST.get(target_upper)
-    if not allowed:
-        return "none", set()
-    if _can_stream_copy is not _ORIGINAL_CAN_STREAM_COPY:
-        return ("full", set()) if _can_stream_copy(source, target_upper) else ("none", set())
-    v_codecs, a_codecs = _probe_stream_codecs(source)
-    if not v_codecs:
-        return "none", set()
-    allowed_v, allowed_a = allowed
-    if not v_codecs.issubset(allowed_v):
-        return "none", v_codecs
-    if a_codecs.issubset(allowed_a):
-        return "full", v_codecs
-    return "video_only", v_codecs
-
 def required_dependencies(source_format, target_format, **options):
     return ["ffmpeg"]
 
@@ -105,67 +73,33 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
     cmd = ["ffmpeg", "-i", str(source), "-y", "-loglevel", "error"]
 
     if target_upper in ("MP4", "MOV", "MKV", "AVI"):
-        probed_a_codecs = None
-        did_probe = False
         allowed = _STREAM_COPY_ALLOWLIST.get(target_upper)
-
-        if fps is None and bitrate is None:
-            if allowed and _can_stream_copy is _ORIGINAL_CAN_STREAM_COPY:
-                v_codecs, probed_a_codecs = _probe_stream_codecs(source)
-                did_probe = True
-                if v_codecs:
-                    allowed_v, allowed_a = allowed
-                    if v_codecs.issubset(allowed_v):
-                        copy_mode = "full" if probed_a_codecs.issubset(allowed_a) else "video_only"
-                    else:
-                        copy_mode = "none"
-                else:
-                    copy_mode = "none"
-                    v_codecs = set()
-            else:
-                copy_mode, v_codecs = _plan_stream_copy(source, target_upper)
-
-            if copy_mode == "full":
-                copy_cmd = [
-                    "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
-                    "-map", "0:v", "-map", "0:a?",
-                ]
+        can_copy_audio = False
+        if fps is None and allowed:
+            allowed_v, allowed_a = allowed
+            v_codecs, a_codecs = _probe_stream_codecs(source)
+            audio_compatible = a_codecs is not None and a_codecs.issubset(allowed_a)
+            can_copy_audio = bool(a_codecs) and audio_compatible
+            if bitrate is None and v_codecs and v_codecs.issubset(allowed_v):
+                copy_cmd = cmd + ["-map", "0:v", "-map", "0:a?"]
                 if target_upper == "MKV":
                     copy_cmd += ["-map", "0:s?"]
                 if target_upper == "MP4" and "hevc" in v_codecs:
                     copy_cmd += ["-tag:v", "hvc1"]
-                copy_cmd += ["-c", "copy", str(output)]
+                if audio_compatible:
+                    copy_cmd += ["-c", "copy"]
+                else:
+                    copy_cmd += ["-c:v", "copy", "-c:a", "aac"]
+                    if target_upper == "MKV":
+                        copy_cmd += ["-c:s", "copy"]
+                copy_cmd.append(str(output))
                 copy_ok, _ = run_command(apply_ffmpeg_thread_limit(copy_cmd))
                 if copy_ok:
                     return True, ""
-            elif copy_mode == "video_only":
-                hybrid_cmd = [
-                    "ffmpeg", "-i", str(source), "-y", "-loglevel", "error",
-                    "-map", "0:v", "-map", "0:a?",
-                ]
-                if target_upper == "MKV":
-                    hybrid_cmd += ["-map", "0:s?"]
-                if target_upper == "MP4" and "hevc" in v_codecs:
-                    hybrid_cmd += ["-tag:v", "hvc1"]
-                hybrid_cmd += ["-c:v", "copy", "-c:a", "aac"]
-                if target_upper == "MKV":
-                    hybrid_cmd += ["-c:s", "copy"]
-                hybrid_cmd += [str(output)]
-                hybrid_ok, _ = run_command(apply_ffmpeg_thread_limit(hybrid_cmd))
-                if hybrid_ok:
-                    return True, ""
-
-        can_copy_audio = False
-        if fps is None and allowed is not None:
-            if not did_probe and _can_stream_copy is _ORIGINAL_CAN_STREAM_COPY:
-                _, probed_a_codecs = _probe_stream_codecs(source)
-                did_probe = True
-            if probed_a_codecs and probed_a_codecs.issubset(allowed[1]):
-                can_copy_audio = True
 
         audio_codec_flag = "copy" if can_copy_audio else "aac"
 
-        encoder, extra_flags, mode_tag = get_video_encoder(target_upper, hwaccel)
+        encoder, extra_flags, _ = get_video_encoder(target_upper, hwaccel)
         if bitrate:
             filtered_flags = []
             skip_next = False
@@ -202,7 +136,6 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
         if success:
             return True, ""
 
-        # If audio stream copy failed during software transcode, retry re-encoding audio to AAC
         if encoder == "libx264" and can_copy_audio:
             retry_cmd = _build_transcode_cmd(encoder, pre_input_flags, extra_vf_filters, post_flags, "aac")
             success_retry, err_retry = run_command(retry_cmd)
@@ -210,7 +143,6 @@ def convert_video(source, target_ext, fps=None, bitrate=None, hwaccel="auto"):
                 return True, ""
             return False, err_retry
 
-        # Hardware transcode failed; fallback to software libx264 (preserving audio stream copy when possible)
         if encoder != "libx264":
             def _build_sw_fallback(a_codec):
                 fb_cmd = [

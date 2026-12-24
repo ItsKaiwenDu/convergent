@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from customs.file_process import get_convergent_tmp_dir, is_ignored_system_file
 from customs.console import console, get_input, get_char, prompt_paths, clean_paths, prompt_destination, flush_stdin, create_progress
-from customs.run_command import get_last_command_stderr, get_last_command_stdout, run_command, send_to_trash, which_cached
+from customs.run_command import get_last_command_stderr, get_last_command_stdout, run_command
 from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
 from modules.pdf_engine import get_pdf_page_count_fast, merge_pdfs_fast
 
@@ -83,7 +83,7 @@ def get_pdf_page_count(path):
     return get_pdf_page_count_fast(path)
 
 
-def _probe_video_info(path):
+def get_video_stream_info(path):
     """
     Single-call ffprobe returning video stream info, audio presence, and duration:
     {"codec", "width", "height", "fps", "pix_fmt", "has_audio", "duration"} or None.
@@ -148,18 +148,9 @@ def has_audio_stream(path):
         return False
 
 
-def get_video_stream_info(path):
-    info = _probe_video_info(path)
-    if info is not None:
-        if has_audio_stream is not _ORIG_HAS_AUDIO_STREAM:
-            info["has_audio"] = has_audio_stream(path)
-        return info
-    return None
-
-
-_ORIG_GET_MEDIA_DURATION = get_media_duration
-_ORIG_HAS_AUDIO_STREAM = has_audio_stream
-_ORIG_GET_VIDEO_STREAM_INFO = get_video_stream_info
+def _probe_missing_videos(video_files, cache):
+    missing = list(dict.fromkeys(f for f in video_files if f not in cache))
+    cache.update(zip(missing, _map_ordered(get_video_stream_info, missing)))
 
 
 def _check_stream_infos_compatible(infos) -> bool:
@@ -181,14 +172,14 @@ def _check_stream_infos_compatible(infos) -> bool:
     return True
 
 
-def are_videos_stream_compatible(video_files):
+def are_videos_stream_compatible(video_files, probe_cache=None):
     if len(video_files) <= 1:
         return True
-    if get_video_stream_info is _ORIG_GET_VIDEO_STREAM_INFO:
-        infos = _map_ordered(get_video_stream_info, video_files)
-    else:
-        infos = [get_video_stream_info(vf) for vf in video_files]
-    return _check_stream_infos_compatible(infos)
+    if probe_cache is None:
+        probe_cache = {}
+    _probe_missing_videos(video_files, probe_cache)
+    return _check_stream_infos_compatible(probe_cache[f] for f in video_files)
+
 
 def format_seconds(seconds):
     h = int(seconds // 3600)
@@ -277,7 +268,6 @@ def _collect_combine_files(paths, valid_exts, label, interactive=True):
         paths = [paths]
 
     collected = []
-    single_dir = None
 
     if len(paths) == 1:
         path_obj = Path(os.path.expanduser(paths[0]))
@@ -463,7 +453,7 @@ def combine_pdfs(paths, output_path=None, interactive=True):
                 pass
         LAST_COMBINE_ERROR = error.strip() if error else "Failed to combine PDFs"
         if interactive:
-            console.print(f"[bold red]FAILED to combine PDFs[/bold red]")
+            console.print("[bold red]FAILED to combine PDFs[/bold red]")
             if "command not found" in error:
                 console.print("   [bold yellow]Error: 'ghostscript' is required for PDF operations.[/bold yellow]")
                 console.print("   [dim]Install via: brew install ghostscript[/dim]")
@@ -477,14 +467,17 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
     if not video_files:
         return None
 
-    out_ext = video_files[0].suffix.lower() if video_files else ".mp4"
+    out_ext = video_files[0].suffix.lower()
 
     probed_video_cache = {}
-    use_combined_probe = (
-        has_audio_stream is _ORIG_HAS_AUDIO_STREAM
-        and get_media_duration is _ORIG_GET_MEDIA_DURATION
-        and get_video_stream_info is _ORIG_GET_VIDEO_STREAM_INFO
-    )
+
+    def _video_details(files):
+        _probe_missing_videos(files, probed_video_cache)
+        details = []
+        for f in files:
+            info = probed_video_cache[f]
+            details.append({"path": f, "duration": info["duration"] if info else 0.0})
+        return details
 
     if interactive:
         num_files = len(video_files)
@@ -497,18 +490,10 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
                 return None
 
         console.print("\n[dim]Reading video metadata...[/dim]")
-        if use_combined_probe:
-            probed = _map_ordered(_probe_video_info, video_files)
-            video_details = []
-            for f, info in zip(video_files, probed):
-                probed_video_cache[f] = info
-                video_details.append({"path": f, "duration": info["duration"] if info else 0.0})
-        else:
-            durations = _map_ordered(lambda f: get_media_duration(str(f)), video_files)
-            video_details = [{"path": f, "duration": dur} for f, dur in zip(video_files, durations)]
+        video_details = _video_details(video_files)
 
         while True:
-            console.print(f"\n[bold yellow]Combine: Video Order Preview[/bold yellow]")
+            console.print("\n[bold yellow]Combine: Video Order Preview[/bold yellow]")
             for idx, item in enumerate(video_details, 1):
                 duration_str = f"({format_seconds(item['duration'])})" if item['duration'] > 0 else "(unknown duration)"
                 console.print(f" [bold cyan]{idx}.[/bold cyan] {item['path'].name} [dim]{duration_str}[/dim]")
@@ -554,15 +539,7 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
                 
                 if new_files:
                     console.print("\n[dim]Reading video metadata...[/dim]")
-                    if use_combined_probe:
-                        new_probed = _map_ordered(_probe_video_info, new_files)
-                        for f, info in zip(new_files, new_probed):
-                            probed_video_cache[f] = info
-                            video_details.append({"path": f, "duration": info["duration"] if info else 0.0})
-                    else:
-                        new_durs = _map_ordered(lambda f: get_media_duration(str(f)), new_files)
-                        for f, dur in zip(new_files, new_durs):
-                            video_details.append({"path": f, "duration": dur})
+                    video_details.extend(_video_details(new_files))
                     console.print(f"[bold green]✓ Added {len(new_files)} file(s).[/bold green]")
                 else:
                     console.print("[bold red]No video files found to add.[/bold red]")
@@ -596,16 +573,12 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
 
         audio_cache = {}
         duration_cache = {}
-        if use_combined_probe:
-            missing_probe = [vf for vf in video_files if vf not in probed_video_cache]
-            if missing_probe:
-                for vf, info in zip(missing_probe, _map_ordered(_probe_video_info, missing_probe)):
-                    probed_video_cache[vf] = info
-            for vf in video_files:
-                info = probed_video_cache.get(vf)
-                if info is not None:
-                    audio_cache[vf] = info["has_audio"]
-                    duration_cache[vf] = info["duration"]
+        _probe_missing_videos(video_files, probed_video_cache)
+        for vf in video_files:
+            info = probed_video_cache[vf]
+            if info is not None:
+                audio_cache[vf] = info["has_audio"]
+                duration_cache[vf] = info["duration"]
 
         def _cached_has_audio(vf):
             if vf not in audio_cache:
@@ -670,14 +643,8 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
 
     if len({vf.suffix.lower() for vf in video_files}) > 1:
         is_mixed_video = True
-    elif use_combined_probe and len(video_files) > 1:
-        missing_probe = [vf for vf in video_files if vf not in probed_video_cache]
-        if missing_probe:
-            for vf, info in zip(missing_probe, _map_ordered(_probe_video_info, missing_probe)):
-                probed_video_cache[vf] = info
-        is_mixed_video = not _check_stream_infos_compatible([probed_video_cache.get(vf) for vf in video_files])
     else:
-        is_mixed_video = not are_videos_stream_compatible(video_files)
+        is_mixed_video = not are_videos_stream_compatible(video_files, probed_video_cache)
     temp_txt_path = get_convergent_tmp_dir() / f"temp_ffmpeg_concat_{uuid.uuid4().hex[:8]}.txt"
     try:
         with open(temp_txt_path, "w", encoding="utf-8") as f:
@@ -732,7 +699,7 @@ def combine_videos(paths, output_path=None, interactive=True, hwaccel="auto"):
                 pass
         LAST_COMBINE_ERROR = error.strip() if error else "Failed to combine videos"
         if interactive:
-            console.print(f"[bold red]FAILED to combine videos[/bold red]")
+            console.print("[bold red]FAILED to combine videos[/bold red]")
             if error:
                 console.print(f"   [dim]{error.strip()}[/dim]")
         return None
@@ -743,7 +710,7 @@ def combine_audios(paths, output_path=None, interactive=True):
     if not audio_files:
         return None
 
-    out_ext = audio_files[0].suffix.lower() if audio_files else ".mp3"
+    out_ext = audio_files[0].suffix.lower()
 
     if interactive:
         num_files = len(audio_files)
@@ -760,7 +727,7 @@ def combine_audios(paths, output_path=None, interactive=True):
         audio_details = [{"path": f, "duration": duration} for f, duration in zip(audio_files, audio_durs)]
 
         while True:
-            console.print(f"\n[bold yellow]Combine: Audio Order Preview[/bold yellow]")
+            console.print("\n[bold yellow]Combine: Audio Order Preview[/bold yellow]")
             for idx, item in enumerate(audio_details, 1):
                 duration_str = f"({format_seconds(item['duration'])})" if item['duration'] > 0 else "(unknown duration)"
                 console.print(f" [bold cyan]{idx}.[/bold cyan] {item['path'].name} [dim]{duration_str}[/dim]")
@@ -801,7 +768,7 @@ def combine_audios(paths, output_path=None, interactive=True):
     error = ""
 
     if is_mixed_audio:
-        # Use -filter_complex concat for mixed audio formats/codecs to avoid stream copy corruptions & silent failures
+        # Stream copy can silently corrupt output when codecs differ.
         input_args = []
         filter_inputs = []
         for idx, af in enumerate(audio_files):
@@ -815,7 +782,6 @@ def combine_audios(paths, output_path=None, interactive=True):
             if success and tmp_dest.exists():
                 progress.update(task, total=1, completed=1)
     else:
-        # Same format: try concat demuxer with -c copy first for fast lossless concatenation
         temp_txt_path = get_convergent_tmp_dir() / f"temp_ffmpeg_concat_{uuid.uuid4().hex[:8]}.txt"
         try:
             with open(temp_txt_path, "w", encoding="utf-8") as f:
@@ -835,7 +801,6 @@ def combine_audios(paths, output_path=None, interactive=True):
                 cmd = ["ffmpeg", "-f", "concat", "-safe", "0", "-i", str(temp_txt_path), "-c", "copy", "-y", "-loglevel", "error", str(tmp_dest)]
                 success, error = run_command(cmd)
                 if not success:
-                    # Fallback to filter_complex concat if demuxer fails
                     input_args = []
                     filter_inputs = []
                     for idx, af in enumerate(audio_files):
@@ -875,7 +840,7 @@ def combine_audios(paths, output_path=None, interactive=True):
                 pass
         LAST_COMBINE_ERROR = error.strip() if error else "Failed to combine audios"
         if interactive:
-            console.print(f"[bold red]FAILED to combine audios[/bold red]")
+            console.print("[bold red]FAILED to combine audios[/bold red]")
             if error:
                 console.print(f"   [dim]{error.strip()}[/dim]")
         return None
@@ -985,7 +950,7 @@ def combine_gifs(paths, output_path=None, interactive=True):
                 pass
         LAST_COMBINE_ERROR = error.strip() if error else "Failed to combine GIFs"
         if interactive:
-            console.print(f"[bold red]FAILED to combine GIFs[/bold red]")
+            console.print("[bold red]FAILED to combine GIFs[/bold red]")
             if error:
                 console.print(f"   [dim]{error.strip()}[/dim]")
         return None
@@ -1007,7 +972,6 @@ def combine_office(paths, file_type, output_path=None, interactive=True):
 
     from modules.doc import convert_office
 
-    from customs.file_process import get_convergent_tmp_dir
     tmp_dir = get_convergent_tmp_dir()
 
     temp_files_to_clean = []
@@ -1151,7 +1115,7 @@ def combine_office(paths, file_type, output_path=None, interactive=True):
                     pass
             LAST_COMBINE_ERROR = error.strip() if error else "Failed to combine PDFs"
             if interactive:
-                console.print(f"[bold red]FAILED to combine PDFs[/bold red]")
+                console.print("[bold red]FAILED to combine PDFs[/bold red]")
                 if "command not found" in error:
                     console.print("   [bold yellow]Error: 'ghostscript' is required for PDF operations.[/bold yellow]")
                     console.print("   [dim]Install via: brew install ghostscript[/dim]")

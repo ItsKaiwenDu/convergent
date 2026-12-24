@@ -27,22 +27,19 @@ Description:
 
 import os
 import time
-import subprocess
 import sys
 import argparse
-import shlex
 import importlib
 import concurrent.futures
 from pathlib import Path
 from customs import shortcut, file_process
-from customs.file_process import prompt_move_files, FORMAT_REGISTRY, load_failed_run, clear_failed_run, process_stream, retry_options, is_ignored_system_file
+from customs.file_process import prompt_move_files, FORMAT_REGISTRY, load_failed_run, clear_failed_run, retry_options, is_ignored_system_file
 from customs.check_deps import ensure_dependencies, MissingDependencyError
-from customs.run_command import run_command
 from customs.hwaccel import get_optimal_workers
 from customs.console import (
     console, set_stderr_mode, get_input, get_password, get_char, get_choice,
     prompt_fps, prompt_bitrate, prompt_strip_metadata, prompt_new_password,
-    clean_paths, flush_stdin, prompt_paths as _console_prompt_paths, prompt_destination,
+    clean_paths, flush_stdin, prompt_destination,
     create_progress,
 )
 
@@ -67,16 +64,6 @@ def __getattr__(name: str):
 
 def clear_screen():
     os.system('cls' if os.name == 'nt' else 'clear')
-
-def prompt_paths(action: str, allow_folders: bool = True):
-    return _console_prompt_paths(
-        action,
-        allow_folders=allow_folders,
-        console_obj=console,
-        get_input_func=get_input,
-        flush_stdin_func=flush_stdin,
-        clean_paths_func=clean_paths,
-    )
 
 
 class Converter:
@@ -130,9 +117,6 @@ class Converter:
         if needs_model:
             return _get_module("stt").prepare_model(options.get("model", "base"), interactive=interactive, install=self.install_deps)
         return True
-
-    def convert_heic(self, source, target_ext, strip_metadata=False, **kwargs):
-        return _get_module("image").convert_heic(source, target_ext, strip_metadata=strip_metadata)
 
     def convert_video(self, source, target_ext, fps=None, bitrate=None, **kwargs):
         is_stt = kwargs.get("stt", False) or target_ext.upper() in ("TXT", "SRT", "VTT", "MD")
@@ -249,9 +233,6 @@ class Converter:
         if not ensure_dependencies(combine_mod.required_dependencies("txt"), interactive=interactive, install=self.install_deps):
             return None
         return combine_mod.combine_txt(paths, output_path=output_path, interactive=interactive)
-
-    def get_pdf_page_count(self, path):
-        return _get_module("combine").get_pdf_page_count(path)
 
     def split_pdf(self, path, mode="pages", ranges=None, num_parts=None, output_dir=None, interactive=True, display_name=None):
         split_mod = _get_module("split")
@@ -380,7 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def handle_combine(conv, paths, console, get_char, get_choice, get_input):
+def handle_combine(conv, paths, console, get_char, get_choice):
     combine_mod = _get_module("combine")
     buckets = combine_mod.categorize_combine_paths(paths)
     
@@ -393,7 +374,7 @@ def handle_combine(conv, paths, console, get_char, get_choice, get_input):
     
     if len(available_types) > 1:
         console.print("\n[bold yellow]Found multiple file types. What do you want to combine?[/bold yellow]")
-        for i, (t_code, t_name) in enumerate(available_types, 1):
+        for i, (_, t_name) in enumerate(available_types, 1):
             console.print(f" [bold cyan]{i}.[/bold cyan] {t_name}")
         console.print(" [bold white]B[/bold white]. Back")
         c_choice = get_choice("\nSelect Option: ", choices=available_types)
@@ -430,7 +411,7 @@ def handle_combine(conv, paths, console, get_char, get_choice, get_input):
         out_path = conv.combine_txt(selected_paths)
     
     if out_path:
-        prompt_move_files(console, get_char, get_input, [out_path], original_files=selected_paths)
+        prompt_move_files(console, get_char, [out_path], original_files=selected_paths)
         return True
     else:
         get_char("\nPress any key to continue...")
@@ -475,7 +456,7 @@ def handle_split(conv, paths, console, get_char, get_input):
                 split_dirs.append(out_dir)
     
     if split_dirs:
-        prompt_move_files(console, get_char, get_input, split_dirs, original_files=paths)
+        prompt_move_files(console, get_char, split_dirs, original_files=paths)
         return True
     else:
         get_char("\nPress any key to continue...")
@@ -503,7 +484,7 @@ def handle_compress(conv, paths, console, get_char, get_input, time, get_passwor
             get_char("\nPress any key to continue...")
             return False
         
-    console.print(f"\n[bold yellow]Select target format:[/bold yellow]")
+    console.print("\n[bold yellow]Select target format:[/bold yellow]")
     console.print(" [bold cyan]1.[/bold cyan] 7z")
     console.print(" [bold cyan]2.[/bold cyan] rar")
     console.print(" [bold cyan]3.[/bold cyan] tar.bz2")
@@ -536,7 +517,7 @@ def handle_compress(conv, paths, console, get_char, get_input, time, get_passwor
         
     password = None
     if target_fmt in ["ZIP", "7Z", "RAR"]:
-        console.print(f"\n[bold yellow]Add password protection? (y/n):[/bold yellow]", end=" ")
+        console.print("\n[bold yellow]Add password protection? (y/n):[/bold yellow]", end=" ")
         pwd_yn = get_char("")
         if pwd_yn.lower() == 'y':
             password = prompt_new_password(console, get_password_func)
@@ -555,10 +536,10 @@ def handle_compress(conv, paths, console, get_char, get_input, time, get_passwor
             progress.update(task, total=1, completed=1)
     if success:
         console.print(f"\n[bold green]Successfully compressed into {output_name}[/bold green]")
-        prompt_move_files(console, get_char, get_input, [out_path], original_files=paths)
+        prompt_move_files(console, get_char, [out_path], original_files=paths)
         return True
     else:
-        console.print(f"\n[bold red]FAILED to compress:[/bold red]")
+        console.print("\n[bold red]FAILED to compress:[/bold red]")
         console.print(f"   [dim]{error.strip()}[/dim]")
         get_char("\nPress any key to continue...")
         return False
@@ -657,14 +638,14 @@ def handle_decompress(conv, paths, console, get_char, get_input, flush_stdin, cl
             console.print(f"   [dim]{error.strip()}[/dim]")
     
     if decompressed_dirs:
-        prompt_move_files(console, get_char, get_input, decompressed_dirs, original_files=paths)
+        prompt_move_files(console, get_char, decompressed_dirs, original_files=paths)
         return True
     else:
         get_char("\nPress any key to continue...")
         return False
 
 def handle_ocr(conv, paths, console, get_char, get_input, time):
-    console.print(f"\n[bold yellow]Select target format for OCR text:[/bold yellow]")
+    console.print("\n[bold yellow]Select target format for OCR text:[/bold yellow]")
     console.print(" [bold cyan]1.[/bold cyan] txt")
     console.print(" [bold cyan]2.[/bold cyan] md")
     console.print(" [bold cyan]3.[/bold cyan] docx")
@@ -693,7 +674,7 @@ def handle_ocr(conv, paths, console, get_char, get_input, time):
     success_map = {}
     converted = conv.process(["JPG", "PNG", "HEIC", "WEBP", "PDF"], target_fmt, paths, ocr=True, success_map=success_map, use_cache=True, output_dir=dest_dir)
     if converted:
-        prompt_move_files(console, get_char, get_input, converted, original_files=list(success_map.values()))
+        prompt_move_files(console, get_char, converted, original_files=list(success_map.values()))
         return True
     else:
         get_char("\nPress any key to continue...")
@@ -701,12 +682,10 @@ def handle_ocr(conv, paths, console, get_char, get_input, time):
 
 def handle_stt(conv, paths, console, get_char, get_input, time):
     step = 1
-    target_fmt = None
-    model = "base"
 
     while True:
         if step == 1:
-            console.print(f"\n[bold yellow]Select target format for Speech-to-Text:[/bold yellow]")
+            console.print("\n[bold yellow]Select target format for Speech-to-Text:[/bold yellow]")
             console.print(" [bold cyan]1.[/bold cyan] txt")
             console.print(" [bold cyan]2.[/bold cyan] srt")
             console.print(" [bold cyan]3.[/bold cyan] vtt")
@@ -733,7 +712,7 @@ def handle_stt(conv, paths, console, get_char, get_input, time):
             step = 2
 
         elif step == 2:
-            console.print(f"\n[bold yellow]Select STT model size:[/bold yellow]")
+            console.print("\n[bold yellow]Select STT model size:[/bold yellow]")
             console.print(" [bold cyan]1.[/bold cyan] base (~142MB, daily use)")
             console.print(" [bold cyan]2.[/bold cyan] tiny (~75MB, fastest speed)")
             console.print(" [bold cyan]3.[/bold cyan] small (~466MB, better accuracy)")
@@ -772,7 +751,7 @@ def handle_stt(conv, paths, console, get_char, get_input, time):
         output_dir=dest_dir,
     )
     if converted:
-        prompt_move_files(console, get_char, get_input, converted, original_files=list(success_map.values()))
+        prompt_move_files(console, get_char, converted, original_files=list(success_map.values()))
         return True
     else:
         get_char("\nPress any key to continue...")
@@ -789,7 +768,7 @@ def handle_convert(conv, cat_id, paths, console, get_char, get_choice, get_input
     sorted_targets = sorted(list(available_targets))
     
     while True:
-        console.print(f"\n[bold yellow]Convert to:[/bold yellow]")
+        console.print("\n[bold yellow]Convert to:[/bold yellow]")
         key_to_fmt = {}
         for i, fmt in enumerate(sorted_targets):
             key = shortcut.TARGET_KEYS[i] if i < len(shortcut.TARGET_KEYS) else str(i)
@@ -873,7 +852,7 @@ def handle_convert(conv, cat_id, paths, console, get_char, get_choice, get_input
     success_map = {}
     converted = conv.process(source_fmts, target_fmt, paths, fps=fps, bitrate=bitrate, md_pdf_mode=md_pdf_mode, strip_metadata=strip_metadata, success_map=success_map, use_cache=True, output_dir=dest_dir)
     if converted:
-        prompt_move_files(console, get_char, get_input, converted, original_files=list(success_map.values()))
+        prompt_move_files(console, get_char, converted, original_files=list(success_map.values()))
         return True
     else:
         get_char("\nPress any key to continue...")
@@ -901,7 +880,6 @@ def main():
         set_stderr_mode(True)
         if not ensure_dependencies(["mcp"], interactive=sys.stdin.isatty(), install=args.install_deps):
             return
-        import importlib
         mcp_server_mod = importlib.import_module("mcp_server.server")
         mcp_server_mod.conv.install_deps = args.install_deps
         mcp_server_mod.run_server()
@@ -1114,7 +1092,7 @@ def main():
             converted = conv.process(source_fmts, target_fmt, existing_failed,
                                      output_dir=dest_dir,
                                      success_map=success_map, **retry_options(failed_run))
-            prompt_move_files(console, get_char, get_input, converted, original_files=list(success_map.values()))
+            prompt_move_files(console, get_char, converted, original_files=list(success_map.values()))
             continue
 
         if trimmed.upper() in shortcuts:
@@ -1139,7 +1117,7 @@ def main():
 
             cur_valid = [p for p in paths if os.path.exists(os.path.expanduser(p))]
             if not cur_valid:
-                console.print(f"\n[bold red]Error: Specified file or folder path does not exist.[/bold red]")
+                console.print("\n[bold red]Error: Specified file or folder path does not exist.[/bold red]")
                 console.print("[bold yellow]Try another file (or Q to Quit):[/bold yellow] ", end="")
                 retry_in = get_input("").strip()
                 if retry_in.lower() == 'q':
@@ -1241,7 +1219,7 @@ def main():
             op_completed = False
 
             if op == "combine":
-                op_completed = handle_combine(conv, valid_paths, console, get_char, get_choice, get_input)
+                op_completed = handle_combine(conv, valid_paths, console, get_char, get_choice)
             elif op == "split":
                 op_completed = handle_split(conv, valid_paths, console, get_char, get_input)
             elif op == "resize":

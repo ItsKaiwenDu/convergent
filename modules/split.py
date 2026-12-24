@@ -1,5 +1,4 @@
 import os
-import re
 import time
 import uuid
 import shutil
@@ -16,8 +15,6 @@ from customs.run_command import (
     compute_child_thread_limit,
     is_current_request_cancelled,
     run_command,
-    send_to_trash,
-    which_cached,
 )
 from customs.hwaccel import get_video_encoder, get_hwaccel_cmd_parts, get_optimal_workers
 from modules.pdf_engine import (
@@ -49,7 +46,6 @@ def get_split_failed_parts() -> List[Dict[str, Any]]:
     return list(parts) if parts else list(LAST_SPLIT_FAILED_PARTS)
 
 def record_split_generated_file(file_path):
-    global LAST_SPLIT_GENERATED_FILES
     p_str = str(file_path)
     LAST_SPLIT_GENERATED_FILES.append(p_str)
     cur = CURRENT_SPLIT_GENERATED_FILES.get()
@@ -342,12 +338,12 @@ def split_pdf(
                 return out_directory
             record_split_failed_parts([{"part": 1, "error": error or "Failed to split PDF"}])
             if interactive:
-                console.print(f"[bold red]FAILED to split PDF[/bold red]")
+                console.print("[bold red]FAILED to split PDF[/bold red]")
             return None
 
     elif chosen_mode in ('2', 'ranges', 'range', 'custom'):
         if interactive:
-            console.print(f"\n[bold yellow]Enter page ranges for each PDF separated by commas:[/bold yellow]")
+            console.print("\n[bold yellow]Enter page ranges for each PDF separated by commas:[/bold yellow]")
             input_str = get_input("Page ranges: ")
             page_ranges = parse_page_ranges(input_str, total_pages)
             if not page_ranges:
@@ -677,7 +673,7 @@ def split_video(
 
     elif chosen_mode in ('2', 'ranges', 'range', 'custom'):
         if interactive:
-            console.print(f"\n[bold yellow]Enter time ranges separated by commas (e.g., 0-10, 00:01:00-00:02:00):[/bold yellow]")
+            console.print("\n[bold yellow]Enter time ranges separated by commas (e.g., 0-10, 00:01:00-00:02:00):[/bold yellow]")
             input_str = get_input("Ranges: ")
             time_ranges = parse_time_ranges(input_str, duration)
             if not time_ranges:
@@ -860,7 +856,7 @@ def split_audio(
 
     elif chosen_mode in ('2', 'ranges', 'range', 'custom'):
         if interactive:
-            console.print(f"\n[bold yellow]Enter time ranges separated by commas (e.g., 0-10, 00:01:00-00:02:00):[/bold yellow]")
+            console.print("\n[bold yellow]Enter time ranges separated by commas (e.g., 0-10, 00:01:00-00:02:00):[/bold yellow]")
             input_str = get_input("Ranges: ")
             time_ranges = parse_time_ranges(input_str, duration)
             if not time_ranges:
@@ -983,7 +979,6 @@ def split_gif(
                     time.sleep(0.5)
                     continue
                 chosen_mode = sub_choice
-                sub_mode = sub_choice
                 break
             else:
                 console.print(" [dim]Invalid choice[/dim]")
@@ -1021,7 +1016,7 @@ def split_gif(
         else:
             record_split_failed_parts([{"part": 1, "error": error or "Failed to extract GIF frames"}])
             if interactive:
-                console.print(f"[bold red]FAILED to extract frames[/bold red]")
+                console.print("[bold red]FAILED to extract frames[/bold red]")
                 if error:
                     console.print(f"   [dim]{error.strip()}[/dim]")
             return None
@@ -1032,9 +1027,7 @@ def split_gif(
                 console.print("[bold red]Error: Could not determine GIF duration or file is empty.[/bold red]")
             return None
             
-        sub_mode = chosen_mode
-            
-        if sub_mode in ('1', 'interval', 'fixed', 'segments_prompt', 'segments'):
+        if chosen_mode in ('1', 'interval', 'fixed', 'segments_prompt', 'segments'):
             if interactive:
                 interval_str = get_input("Interval in seconds (e.g., 5): ")
                 try:
@@ -1079,9 +1072,9 @@ def split_gif(
                 return out_directory
             return None
 
-        elif sub_mode in ('2', 'ranges', 'range', 'custom'):
+        elif chosen_mode in ('2', 'ranges', 'range', 'custom'):
             if interactive:
-                console.print(f"\n[bold yellow]Enter time ranges separated by commas (e.g., 0-10, 00:01:00-00:02:00):[/bold yellow]")
+                console.print("\n[bold yellow]Enter time ranges separated by commas (e.g., 0-10, 00:01:00-00:02:00):[/bold yellow]")
                 input_str = get_input("Ranges: ")
                 time_ranges = parse_time_ranges(input_str, duration)
                 if not time_ranges:
@@ -1110,7 +1103,7 @@ def split_gif(
                 return out_directory
             return None
 
-        elif sub_mode in ('3', 'parts', 'n_parts', 'split_parts'):
+        elif chosen_mode in ('3', 'parts', 'n_parts', 'split_parts'):
             if interactive:
                 num_str = get_input("Number of parts: ")
                 try:
@@ -1201,7 +1194,7 @@ def split_office(
                 
         if not temp_pdf.exists():
             if interactive:
-                console.print(f"[bold red]Failed to produce PDF for splitting.[/bold red]")
+                console.print("[bold red]Failed to produce PDF for splitting.[/bold red]")
             return None
             
         target_output_dir = Path(os.path.expanduser(str(output_dir))) if output_dir else (path_obj.parent / f"{path_obj.stem}_split")

@@ -8,21 +8,11 @@ import uuid
 from pathlib import Path
 from typing import Callable, List, Optional
 
-# Add parent directory to sys.path to allow importing from customs layer
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from customs.console import console, get_char, get_input
 
 SHORTCUTS_FILE = Path.home() / ".convergent_shortcuts.json"
 SERVICES_DIR = Path.home() / "Library" / "Services"
-
-def load_shortcuts():
-    if not SHORTCUTS_FILE.exists():
-        return {}
-    try:
-        with open(SHORTCUTS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return {}
 
 def build_shell_command(convergent_dir: str, shortcut_key: str) -> str:
     escaped_dir = convergent_dir.replace("\\", "\\\\").replace('"', '\\"')
@@ -214,12 +204,12 @@ def add_quick_action(
     write_workflow(service_path, service_name, str(repo), shortcut_key)
     register_service()
 
-    console.print(f"\n[bold green]Successfully installed Quick Action![/bold green]")
+    console.print("\n[bold green]Successfully installed Quick Action![/bold green]")
     console.print(f"Location: [dim]{service_path}[/dim]")
     console.print(f"Shortcut key: [[bold cyan]{shortcut_key}[/bold cyan]] {shortcut['title']}")
-    console.print(f"\n[bold yellow]How to use:[/bold yellow]")
+    console.print("\n[bold yellow]How to use:[/bold yellow]")
     console.print(f"  In Finder, right-click file(s) or folder(s) → [bold white]{service_name}[/bold white] (or under 'Quick Actions')")
-    console.print(f"\n[bold yellow]To remove later:[/bold yellow]")
+    console.print("\n[bold yellow]To remove later:[/bold yellow]")
     console.print("  Run `make quick-action` and choose [bold white]-[/bold white]")
     return service_path
 

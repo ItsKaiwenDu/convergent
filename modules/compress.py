@@ -1,11 +1,9 @@
 import os
 import uuid
-import subprocess
 import shutil
 from pathlib import Path
-from customs.run_command import run_command, send_to_trash, which_cached
+from customs.run_command import run_command, which_cached
 
-from customs.console import console
 
 def _normalize_format_choice(format_choice):
     fmt = str(format_choice or "").strip().upper().lstrip(".")

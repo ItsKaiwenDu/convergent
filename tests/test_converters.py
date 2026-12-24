@@ -159,7 +159,7 @@ class TestImageAndOCR(unittest.TestCase):
             self.assertNotIn("-strip", strip_call_args)
             self.assertLess(strip_call_args.index("-auto-orient"), strip_call_args.index("+profile"))
 
-    def test_convert_heic_delegates_to_convert_image(self):
+    def test_heic_registry_routes_metadata_and_orientation_options(self):
         src_heic = self.dir_path / "photo.heic"
         src_heic.write_bytes(b"fake heic")
 
@@ -171,7 +171,7 @@ class TestImageAndOCR(unittest.TestCase):
              patch("modules.image.macos_image.is_available", return_value=False), \
              patch("modules.image.shutil.which", side_effect=lambda c: f"/usr/local/bin/{c}" if c in ("sips", "magick") else None), \
              patch("modules.image.run_command", side_effect=fake_run) as mock_cmd:
-            ok, err = image.convert_heic(src_heic, "JPG", strip_metadata=True)
+            _, ok, err, _ = self.conv.process_single_file(src_heic, "JPG", strip_metadata=True)
             self.assertTrue(ok, err)
             self.assertEqual(mock_cmd.call_count, 1)
             magick_args = mock_cmd.call_args[0][0]
@@ -186,7 +186,7 @@ class TestImageAndOCR(unittest.TestCase):
              patch("modules.image.shutil.which", side_effect=lambda c: "/usr/bin/sips" if c == "sips" else None), \
              patch("modules.image.subprocess.run", return_value=mock_proc), \
              patch("modules.image.run_command", side_effect=fake_run) as mock_cmd:
-            ok, err = image.convert_heic(src_heic, "PNG", strip_metadata=False)
+            _, ok, err, _ = self.conv.process_single_file(src_heic, "PNG", strip_metadata=False)
             self.assertTrue(ok, err)
             self.assertEqual(mock_cmd.call_count, 1)
             self.assertEqual(mock_cmd.call_args[0][0][0], "sips")
@@ -229,7 +229,7 @@ class TestImageAndOCR(unittest.TestCase):
 
             empty_heic = self.dir_path / "empty.heic"
             empty_heic.write_bytes(b"")
-            ok_heic, err_heic = image.convert_heic(empty_heic, "JPG")
+            ok_heic, err_heic = image.convert_image(empty_heic, "JPG")
             self.assertFalse(ok_heic)
             self.assertTrue(len(err_heic) > 0)
 
@@ -630,7 +630,7 @@ class TestVideoAudioAndHwaccel(unittest.TestCase):
 
         src = self.dir_path / "in.avi"
         src.write_bytes(b"avi")
-        with patch("modules.video._can_stream_copy", return_value=False), \
+        with patch("modules.video._probe_stream_codecs", return_value=(None, None)), \
              patch("modules.video.get_video_encoder", return_value=("h264_videotoolbox", ["-allow_sw", "0", "-q:v", "65", "-pix_fmt", "yuv420p"], "vt")), \
              patch("modules.video.run_command", return_value=(True, "")) as mock_cmd:
             video_mod.convert_video(src, "MP4", bitrate="2M")
@@ -643,7 +643,7 @@ class TestVideoAudioAndHwaccel(unittest.TestCase):
         self.assertEqual(enc_vaapi, "h264_vaapi")
         self.assertEqual(flags_vaapi, [])
 
-        with patch("modules.video._can_stream_copy", return_value=False), \
+        with patch("modules.video._probe_stream_codecs", return_value=(None, None)), \
              patch("modules.video.get_video_encoder", return_value=("h264_vaapi", [], "vaapi")), \
              patch("modules.video.run_command", return_value=(True, "")) as mock_vcmd:
             video_mod.convert_video(src, "MP4")

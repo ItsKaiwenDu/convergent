@@ -1,8 +1,5 @@
-"""Regression unit tests for P0 and P1 bugs found in the real-world benchmark."""
-
 from __future__ import annotations
 
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -15,7 +12,7 @@ import convergent
 from customs import cache, file_process
 from customs.run_command import CURRENT_CHILD_THREADS
 from mcp_server import server as mcp_server
-from modules import combine, compress, decompress, image, macos_image, ocr, pdf_engine, resize, split, video
+from modules import combine, decompress, image, ocr, pdf_engine, resize, split, video
 
 
 class TestBenchmarkFixes(unittest.TestCase):
@@ -77,14 +74,11 @@ class TestBenchmarkFixes(unittest.TestCase):
                     Path(arg.split("=", 1)[1]).write_bytes(b"%PDF-1.4\nshort\n")
             return True, ""
 
-        def fake_count(path, allow_subprocess=True):
-            return 3 if Path(path).name in ("a.pdf", "b.pdf") else 3
-
         with patch("modules.combine.merge_pdfs_fast", return_value=(False, "parser failed")), \
              patch("modules.combine.run_command", side_effect=fake_gs), \
              patch("modules.combine.get_last_command_stderr", return_value=""), \
              patch("modules.combine.get_last_command_stdout", return_value=""), \
-             patch("modules.combine.get_pdf_page_count_fast", side_effect=fake_count):
+             patch("modules.combine.get_pdf_page_count_fast", return_value=3):
             res = combine.combine_pdfs([str(p1), str(p2)], output_path=str(out), interactive=False)
 
         self.assertIsNone(res)
